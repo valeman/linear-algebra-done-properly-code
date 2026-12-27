@@ -1,0 +1,266 @@
+"""Lab 06: Jordan Canonical Form, Non-Normal Transient Blowup in RNNs & Puiseux Sensitivity.
+
+Companion executable laboratory for Chapter 6 of
+*Linear Algebra Done Properly* by Valery Manokhin.
+"""
+from __future__ import annotations
+
+import numpy as np
+import sympy as sp
+
+
+def verify_jordan_canonical_form_symbolic() -> dict[str, object]:
+    """Construct a 4x4 matrix similar to diag(J_3(2), J_1(5)) and verify its Jordan chain."""
+    J_true = sp.Matrix(
+        [
+            [2, 1, 0, 0],
+            [0, 2, 1, 0],
+            [0, 0, 2, 0],
+            [0, 0, 0, 5],
+        ]
+    )
+    P = sp.Matrix(
+        [
+            [1, 1, 0, 0],
+            [0, 1, 1, 0],
+            [0, 0, 1, 1],
+            [1, 0, 0, 2],
+        ]
+    )
+    A = P * J_true * P.inv()
+    P_calc, J_calc = A.jordan_form()
+
+    # Verify exact similarity and Jordan chain (A - 2I)v3 = v2, (A - 2I)v2 = v1, (A - 2I)v1 = 0
+    sim_ok = sp.simplify(P_calc * J_calc * P_calc.inv() - A) == sp.zeros(4)
+    N = A - 2 * sp.eye(4)
+    v1, v2, v3 = P[:, 0], P[:, 1], P[:, 2]
+    chain_ok = (
+        (N * v1 == sp.zeros(4, 1))
+        and (N * v2 == v1)
+        and (N * v3 == v2)
+        and (N**3 * v3 == sp.zeros(4, 1))
+    )
+    # Nullity sequence dim ker(N^k) for k=1,2,3 gives Weyr numbers (1, 1, 1) -> single block of size 3
+    nullities = [4 - (N**k).rank() for k in [1, 2, 3]]
+    return {
+        "det_P": int(P.det()),
+        "sim_ok": bool(sim_ok),
+        "chain_ok": bool(chain_ok),
+        "nullities_N_k": nullities,
+    }
+
+
+def rnn_nonnormal_transient_amplification(
+    lam: float = 0.85, gamma: float = 3.0, t_max: int = 40
+) -> dict[str, object]:
+    """Compare ||A^t||_2 for diagonalizable vs. defective Jordan/non-normal contractions (rho = 0.85 < 1).
+
+    Even though every eigenvalue satisfies |lambda| = 0.85 < 1 so A^t -> 0 as t -> infinity,
+    a k x k defective block with superdiagonal coupling gamma exhibits transient growth
+        ||A^t||_2 ~ C(t, k-1) * gamma^{k-1} * lam^{t - k + 1},
+    explaining why spectral radius alone cannot prevent exploding gradients in deep RNNs.
+    """
+    steps = np.arange(0, t_max + 1)
+    norms: dict[str, list[float]] = {}
+    peaks: dict[str, tuple[int, float]] = {}
+
+    for k, label in [(1, "diag_k1"), (2, "jordan_k2"), (3, "jordan_k3"), (4, "jordan_k4")]:
+        A = lam * np.eye(k)
+        for i in range(k - 1):
+            A[i, i + 1] = gamma
+        seq: list[float] = []
+        Ak = np.eye(k)
+        for _ in steps:
+            seq.append(float(np.linalg.norm(Ak, 2)))
+            Ak = Ak @ A
+        norms[label] = seq
+        t_peak = int(np.argmax(seq))
+        peaks[label] = (t_peak, float(seq[t_peak]))
+
+    return {"steps": steps.tolist(), "lam": lam, "gamma": gamma, "norms": norms, "peaks": peaks}
+
+
+def puiseux_defective_eigenvalue_sensitivity(
+    k: int = 4, eps_values: list[float] | None = None
+) -> list[dict[str, float]]:
+    """Measure eigenvalue splitting |lambda_pert| = eps^{1/k} on a perturbed k x k Jordan block."""
+    if eps_values is None:
+        eps_values = [1e-2, 1e-4, 1e-6, 1e-8, 1e-10, 1e-12]
+    J0 = np.diag(np.ones(k - 1), 1)  # nilpotent J_k(0)
+    rows: list[dict[str, float]] = []
+    for eps in eps_values:
+        A_pert = J0.copy()
+        A_pert[k - 1, 0] = eps
+        eigs = np.linalg.eigvals(A_pert)
+        max_shift = float(np.max(np.abs(eigs)))
+        theory = float(eps ** (1.0 / k))
+        rows.append(
+            {
+                "eps": eps,
+                "max_shift": max_shift,
+                "theory_eps_1_over_k": theory,
+                "amplification": max_shift / eps,
+                "rel_err": abs(max_shift - theory) / theory,
+            }
+        )
+    return rows
+
+
+def pseudospectrum_grid_and_weyr(
+    k: int = 4, grid_n: int = 81, extent: float = 0.65
+) -> dict[str, object]:
+    """Evaluate resolvent norm ||(zI - J_k(0))^{-1}||_2 on a 2D complex grid
+    and verify Segre-Weyr conjugate partition duality.
+    """
+    J0 = np.diag(np.ones(k - 1), 1)
+    xs = np.linspace(-extent, extent, grid_n)
+    ys = np.linspace(-extent, extent, grid_n)
+    X, Y = np.meshgrid(xs, ys)
+    Z = X + 1j * Y
+    smin = np.zeros((grid_n, grid_n), dtype=float)
+    I_k = np.eye(k, dtype=complex)
+    for i in range(grid_n):
+        for j in range(grid_n):
+            sv = np.linalg.svd(Z[i, j] * I_k - J0, compute_uv=False)
+            smin[i, j] = float(sv[-1])
+
+    # Segre partition (block sizes) vs. conjugate Weyr partition (counts of blocks >= m)
+    segre = [4, 2, 1]
+    weyr = [sum(1 for b in segre if b >= m) for m in range(1, max(segre) + 1)]
+    return {
+        "xs": xs,
+        "ys": ys,
+        "sigma_min_grid": smin,
+        "segre": segre,
+        "weyr": weyr,
+        "duality_sum_ok": sum(segre) == sum(weyr),
+        "radius_eps_1e4": float(1e-4 ** (1.0 / k)),
+    }
+
+
+def constructive_jordan_weyr_and_kreiss_polyak(
+    lam: float = 0.85, gamma: float = 3.0
+) -> dict[str, object]:
+    """1. Constructively execute Algorithm 6.1 (top-down kernel chain extraction & Weyr form
+    W = Pi^T J Pi) on a 5x5 nilpotent-shifted matrix with Segre (3, 2) / Weyr (2, 2, 1).
+    2. Compute discrete Kreiss constants K(A) and Henrici departure from normality Delta_F(A)
+    for A = lam I_k + gamma N_k (k=1..4), verifying K(A) <= sup_t ||A^t||_2 <= e k K(A).
+    3. Verify Polyak heavy-ball critical damping as a 2x2 defective Jordan block J_2(sqrt(beta*)).
+    """
+    # 1. Constructive top-down kernel chain extraction + Weyr permutation (Segre (3,2) -> Weyr (2,2,1))
+    J5 = sp.Matrix(
+        [
+            [3, 1, 0, 0, 0],
+            [0, 3, 1, 0, 0],
+            [0, 0, 3, 0, 0],
+            [0, 0, 0, 3, 1],
+            [0, 0, 0, 0, 3],
+        ]
+    )
+    U5 = sp.Matrix(
+        [
+            [1, 1, 0, 0, 0],
+            [0, 1, 1, 0, 0],
+            [0, 0, 1, 1, 0],
+            [0, 0, 0, 1, 1],
+            [0, 0, 0, 0, 1],
+        ]
+    )
+    A5 = U5 * J5 * U5.inv()
+    N5 = A5 - 3 * sp.eye(5)
+    nulls5 = [5 - (N5**m).rank() for m in (1, 2, 3)]  # [2, 4, 5] -> Weyr [2, 2, 1]
+    weyr5 = [nulls5[0], nulls5[1] - nulls5[0], nulls5[2] - nulls5[1]]
+    # Top-down extraction: pick v_top in K_3 \ K_2, propagate down; pick u_top in K_2 \ (K_1 + N(K_3))
+    K1 = N5.nullspace()
+    K2 = (N5**2).nullspace()
+    K3 = (N5**3).nullspace()
+    def _independent(cand: sp.Matrix, existing: list[sp.Matrix]) -> bool:
+        if not existing:
+            return cand != sp.zeros(cand.rows, 1)
+        M = sp.Matrix.hstack(*existing)
+        return sp.Matrix.hstack(M, cand).rank() > M.rank()
+    v3 = next(c for c in K3 if _independent(c, K2))
+    v2, v1 = N5 * v3, (N5**2) * v3
+    u2 = next(c for c in K2 if _independent(c, K1 + [v2]))
+    u1 = N5 * u2
+    P_jordan = sp.Matrix.hstack(v1, v2, v3, u1, u2)
+    J_recovered = sp.simplify(P_jordan.inv() * A5 * P_jordan)
+    # Level-by-level Weyr permutation: bottoms [v1, u1], level-2 [v2, u2], level-3 [v3]
+    P_weyr = sp.Matrix.hstack(v1, u1, v2, u2, v3)
+    W_recovered = sp.simplify(P_weyr.inv() * A5 * P_weyr)
+    jordan_weyr_ok = (J_recovered == J5) and (W_recovered == sp.Matrix([
+        [3, 0, 1, 0, 0],
+        [0, 3, 0, 1, 0],
+        [0, 0, 3, 0, 1],
+        [0, 0, 0, 3, 0],
+        [0, 0, 0, 0, 3],
+    ]))
+
+    # 2. Discrete Kreiss constant K(A) = sup_{|z|>1} (|z|-1) ||(zI - A)^{-1}||_2 & Henrici Delta_F
+    kreiss_rows: list[dict[str, float]] = []
+    # Sample real/complex radii outside unit circle (for real positive A, max occurs on real z > 1)
+    radii = np.concatenate([1.0 + np.geomspace(1e-3, 5.0, 250), np.array([1e4])])
+    for k in (1, 2, 3, 4):
+        Ak_mat = lam * np.eye(k)
+        for i in range(k - 1):
+            Ak_mat[i, i + 1] = gamma
+        # Exact peak over t = 0..60
+        cur = np.eye(k)
+        peak_norm = 1.0
+        for _ in range(60):
+            peak_norm = max(peak_norm, float(np.linalg.norm(cur, 2)))
+            cur = cur @ Ak_mat
+        # Kreiss constant estimate (exact on real axis z > 1 for nonnegative upper-triangular A)
+        k_vals = [(r - 1.0) * float(np.linalg.norm(np.linalg.inv(r * np.eye(k) - Ak_mat), 2)) for r in radii]
+        K_A = float(max(k_vals))
+        henrici = float(np.sqrt(max(0.0, np.linalg.norm(Ak_mat, "fro") ** 2 - k * (lam**2))))
+        kreiss_rows.append(
+            {
+                "k": float(k),
+                "peak_norm": peak_norm,
+                "kreiss_K": K_A,
+                "upper_bound": float(np.e * k * K_A),
+                "henrici_delta_F": henrici,
+            }
+        )
+
+    # 3. Polyak Heavy-Ball critical damping: T(beta) = [[1 + beta - eta*L, -beta], [1, 0]]
+    # For scalar quadratic with curvature L=1.0, step eta=0.25: critical beta* = (1 - sqrt(eta*L))^2 = 0.25
+    eta_hb, L_hb = 0.25, 1.0
+    beta_crit = (1.0 - np.sqrt(eta_hb * L_hb)) ** 2  # 0.25 -> repeated eigenvalue r = 0.5, defective J_2(0.5)!
+    T_crit = sp.Matrix([[1 + sp.Rational(1, 4) - sp.Rational(1, 4), -sp.Rational(1, 4)], [1, 0]])
+    _, J_hb = T_crit.jordan_form()
+    polyak_defective_ok = (J_hb == sp.Matrix([[sp.Rational(1, 2), 1], [0, sp.Rational(1, 2)]]))
+    # Compare 15-step contraction of critically damped (beta=0.25) vs plain GD (beta=0)
+    T_num = np.array([[1.0 + beta_crit - eta_hb * L_hb, -beta_crit], [1.0, 0.0]])
+    T_gd = np.array([[1.0 - eta_hb * L_hb, 0.0], [1.0, 0.0]])
+    x0 = np.array([1.0, 1.0])
+    err_crit_15 = float(abs((np.linalg.matrix_power(T_num, 15) @ x0)[0]))
+    err_gd_15 = float(abs((np.linalg.matrix_power(T_gd, 15) @ x0)[0]))
+
+    return {
+        "weyr5": weyr5,
+        "jordan_weyr_ok": bool(jordan_weyr_ok),
+        "kreiss_rows": kreiss_rows,
+        "polyak_defective_ok": bool(polyak_defective_ok),
+        "polyak_err_15": err_crit_15,
+        "gd_err_15": err_gd_15,
+        "polyak_speedup_ratio": err_gd_15 / err_crit_15,
+    }
+
+
+if __name__ == "__main__":
+    print("=== Lab 06: Jordan Form, RNN Non-Normal Blowup & Puiseux Sensitivity ===")
+    print("Symbolic Jordan:", verify_jordan_canonical_form_symbolic())
+    rnn = rnn_nonnormal_transient_amplification()
+    print("RNN transient peaks (t_peak, max ||A^t||_2):", rnn["peaks"])
+    for r in puiseux_defective_eigenvalue_sensitivity():
+        print(
+            f"eps={r['eps']:.0e} | shift={r['max_shift']:.3e} | "
+            f"theory={r['theory_eps_1_over_k']:.3e} | amp={r['amplification']:.1e}x"
+        )
+    kp = constructive_jordan_weyr_and_kreiss_polyak()
+    print("Constructive Jordan/Weyr OK:", kp["jordan_weyr_ok"], "| Weyr:", kp["weyr5"])
+    for r in kp["kreiss_rows"]:
+        print(f"k={int(r['k'])}: K(A)={r['kreiss_K']:.2f} <= peak={r['peak_norm']:.2f} <= e*k*K={r['upper_bound']:.1f} | Henrici={r['henrici_delta_F']:.2f}")
+    print(f"Polyak J_2(0.5) OK={kp['polyak_defective_ok']} | err15={kp['polyak_err_15']:.2e} vs GD={kp['gd_err_15']:.2e} ({kp['polyak_speedup_ratio']:.1f}x)")

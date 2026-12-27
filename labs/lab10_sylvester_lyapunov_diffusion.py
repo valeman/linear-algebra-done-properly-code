@@ -1,0 +1,218 @@
+"""Lab 10: Matrix Equations (Sylvester, Lyapunov, Riccati), Diffusion SDEs & LQR Control.
+
+Companion executable laboratory for Chapter 10 of
+*Linear Algebra Done Properly* by Valery Manokhin.
+"""
+from __future__ import annotations
+
+import numpy as np
+import scipy.linalg as sla
+import sympy as sp
+
+
+def verify_sylvester_kronecker_symbolic() -> dict[str, object]:
+    """Symbolically verify unique solvability of AX + XB = C via Kronecker vectorization
+    (I_n kron A + B^T kron I_m) vec(X) = vec(C) when sigma(A) cap sigma(-B) = empty.
+    """
+    A = sp.Matrix([[1, 2], [0, 3]])  # eigenvalues {1, 3}
+    B = sp.Matrix([[2, 1], [0, 4]])  # eigenvalues {2, 4} -> -sigma(B) = {-2, -4}, disjoint!
+    C = sp.Matrix([[5, 11], [6, 17]])
+
+    K = sp.kronecker_product(sp.eye(2), A) + sp.kronecker_product(B.T, sp.eye(2))
+    det_K = int(K.det())
+    # Column-major vec(C)
+    vec_C = sp.Matrix([C[0, 0], C[1, 0], C[0, 1], C[1, 1]])
+    vec_X = K.LUsolve(vec_C)
+    X = sp.Matrix([[vec_X[0], vec_X[2]], [vec_X[1], vec_X[3]]])
+    res_ok = (A * X + X * B - C) == sp.zeros(2)
+    return {
+        "det_kronecker": det_K,
+        "X_exact": [[str(X[i, j]) for j in range(2)] for i in range(2)],
+        "residual_zero": bool(res_ok),
+    }
+
+
+def bartels_stewart_sylvester(A: np.ndarray, B: np.ndarray, C: np.ndarray) -> np.ndarray:
+    """Constructive Bartels-Stewart algorithm solving AX + XB = C in O(m^3 + n^3) flops
+    via complex Schur decompositions A = U T_A U^H and B = V S_B V^H (both upper-triangular),
+    reducing to column-by-column O(mn(m+n)) triangular back-substitution.
+    """
+    T_A, U = sla.schur(A, output="complex")
+    S_B, V = sla.schur(B, output="complex")
+    F = U.conj().T @ C @ V
+    m, n = C.shape
+    Y = np.zeros((m, n), dtype=complex)
+    # Solve T_A Y + Y S_B = F column-by-column (S_B upper-triangular, T_A upper-triangular)
+    for j in range(n):
+        rhs = F[:, j].copy()
+        if j > 0:
+            rhs -= Y[:, :j] @ S_B[:j, j]
+        Y[:, j] = sla.solve_triangular(T_A + S_B[j, j] * np.eye(m), rhs, lower=False)
+    X = U @ Y @ V.conj().T
+    return np.real_if_close(X)
+
+
+def verify_bartels_stewart_and_lyapunov(n: int = 12, seed: int = 11) -> dict[str, float]:
+    """Verify Bartels-Stewart Sylvester & continuous Lyapunov A X + X A^T + Q = 0 against SciPy
+    and confirm positive definiteness of X when A is Hurwitz and Q > 0.
+    """
+    rng = np.random.default_rng(seed)
+    M = rng.standard_normal((n, n))
+    # Shift to strictly Hurwitz: Re(lambda_i) < -1.0
+    max_re = float(np.max(np.real(np.linalg.eigvals(M))))
+    A = M - (max_re + 1.5) * np.eye(n)
+    G = rng.standard_normal((n, n))
+    Q = G @ G.T + 0.5 * np.eye(n)
+
+    X_bs = bartels_stewart_sylvester(A, A.T, -Q)
+    X_ref = sla.solve_continuous_lyapunov(A, -Q)
+    res_bs = float(np.linalg.norm(A @ X_bs + X_bs @ A.T + Q, 2) / np.linalg.norm(Q, 2))
+    diff_ref = float(np.linalg.norm(X_bs - X_ref, 2) / np.linalg.norm(X_ref, 2))
+    min_eig_X = float(np.min(np.linalg.eigvalsh(0.5 * (X_bs + X_bs.T))))
+    return {
+        "n": float(n),
+        "res_bs": res_bs,
+        "diff_scipy": diff_ref,
+        "min_eig_X": min_eig_X,
+    }
+
+
+def diffusion_sde_lyapunov_covariance_study() -> dict[str, object]:
+    """Simulate a 4D linear Ornstein-Uhlenbeck / score-based diffusion SDE
+        dX_t = A X_t dt + B dW_t
+    whose exact covariance evolves via the differential Lyapunov equation
+        dSigma/dt = A Sigma + Sigma A^T + Q  (Q = B B^T),
+    converging exponentially to the steady-state Lyapunov solution Sigma_inf.
+    """
+    A = np.array(
+        [
+            [-0.8, 1.2, 0.0, 0.0],
+            [-1.2, -0.8, 0.5, 0.0],
+            [0.0, 0.0, -1.4, 0.9],
+            [0.0, 0.0, -0.9, -1.4],
+        ]
+    )
+    B = np.array([[0.9, 0.2], [0.0, 0.8], [0.3, 0.5], [0.1, 0.7]])
+    Q = B @ B.T
+    Sigma_inf = sla.solve_continuous_lyapunov(A, -Q)
+
+    # Exact closed-form covariance evolution: Sigma(t) = Sigma_inf + e^{At} (Sigma_0 - Sigma_inf) e^{A^T t}
+    Sigma_0 = 2.5 * np.eye(4)
+    ts = np.linspace(0.0, 6.0, 121)
+    dists: list[float] = []
+    traces: list[float] = []
+    for t in ts:
+        E = sla.expm(A * t)
+        Sig_t = Sigma_inf + E @ (Sigma_0 - Sigma_inf) @ E.T
+        dists.append(float(np.linalg.norm(Sig_t - Sigma_inf, "fro")))
+        traces.append(float(np.trace(Sig_t)))
+
+    # Monte Carlo cross-check at T = 6.0 with 8000 Euler-Maruyama trajectories
+    rng = np.random.default_rng(7)
+    n_paths = 8000
+    dt = 0.02
+    n_steps = int(6.0 / dt)
+    X = rng.standard_normal((n_paths, 4)) * np.sqrt(2.5)
+    sqrt_dt = np.sqrt(dt)
+    for _ in range(n_steps):
+        dW = rng.standard_normal((n_paths, 2)) * sqrt_dt
+        X = X + dt * (X @ A.T) + dW @ B.T
+    Sigma_mc = (X.T @ X) / n_paths
+    mc_rel_err = float(np.linalg.norm(Sigma_mc - Sigma_inf, "fro") / np.linalg.norm(Sigma_inf, "fro"))
+
+    return {
+        "ts": ts,
+        "dists": dists,
+        "traces": traces,
+        "trace_inf": float(np.trace(Sigma_inf)),
+        "final_dist": dists[-1],
+        "mc_rel_err": mc_rel_err,
+    }
+
+
+def lqr_riccati_and_balanced_truncation_study() -> dict[str, object]:
+    """Verify (1) Continuous Algebraic Riccati Equation (CARE) for LQR stabilization of an
+    unstable double-integrator + oscillator and (2) Balanced Truncation of an 8-state SSM
+    using controllability & observability Lyapunov Gramians W_c, W_o.
+    """
+    # 1) Unstable 4-state plant stabilized via LQR CARE: A^T P + P A - P B R^{-1} B^T P + Q = 0
+    A_p = np.array(
+        [
+            [0.0, 1.0, 0.0, 0.0],
+            [0.5, 0.0, -0.3, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [-0.3, 0.0, 0.2, 0.0],
+        ]
+    )
+    B_p = np.array([[0.0], [1.0], [0.0], [0.5]])
+    Q_p = np.diag([2.0, 0.5, 2.0, 0.5])
+    R_p = np.array([[1.0]])
+
+    open_loop_max_re = float(np.max(np.real(np.linalg.eigvals(A_p))))
+    P = sla.solve_continuous_are(A_p, B_p, Q_p, R_p)
+    K_lqr = sla.solve(R_p, B_p.T @ P)
+    A_cl = A_p - B_p @ K_lqr
+    closed_loop_max_re = float(np.max(np.real(np.linalg.eigvals(A_cl))))
+    care_res = float(
+        np.linalg.norm(A_p.T @ P + P @ A_p - P @ B_p @ K_lqr + Q_p, 2) / max(np.linalg.norm(P, 2), 1.0)
+    )
+
+    # 2) Balanced Truncation of an 8-state Hurwitz SSM via Lyapunov Gramians
+    n_ssm = 8
+    lam = -np.geomspace(0.25, 18.0, n_ssm)
+    A_s = np.diag(lam)
+    B_s = np.ones((n_ssm, 1))
+    C_s = (1.0 / np.arange(1, n_ssm + 1, dtype=float))[None, :]
+
+    Wc = sla.solve_continuous_lyapunov(A_s, -(B_s @ B_s.T))
+    Wo = sla.solve_continuous_lyapunov(A_s.T, -(C_s.T @ C_s))
+    # Hankel singular values = sqrt(eig(Wc Wo))
+    Lc = np.linalg.cholesky(Wc)
+    Lo = np.linalg.cholesky(Wo)
+    U_b, hsv, Vt_b = np.linalg.svd(Lo.T @ Lc)
+
+    # Glover H-infinity truncation error bound for keeping r states: <= 2 * sum_{i>r} hsv_i
+    trunc_rows: list[dict[str, float]] = []
+    # Exact balanced transformation T = Lc @ Vt_b.T @ diag(hsv^{-1/2})
+    inv_sqrt_s = 1.0 / np.sqrt(hsv)
+    T = Lc @ Vt_b.T @ np.diag(inv_sqrt_s)
+    T_inv = np.diag(inv_sqrt_s) @ U_b.T @ Lo.T
+    A_bal = T_inv @ A_s @ T
+    B_bal = T_inv @ B_s
+    C_bal = C_s @ T
+
+    freqs = np.geomspace(1e-2, 1e2, 200)
+    G_full_c = np.array([(C_s @ sla.solve(1j * w * np.eye(n_ssm) - A_s, B_s))[0, 0] for w in freqs])
+    for r in [1, 2, 3, 4, 6]:
+        Ar, Br, Cr = A_bal[:r, :r], B_bal[:r, :], C_bal[:, :r]
+        G_r = np.array([(Cr @ sla.solve(1j * w * np.eye(r) - Ar, Br))[0, 0] for w in freqs])
+        hinf_err = float(np.max(np.abs(G_full_c - G_r)))
+        glover_bound = 2.0 * float(np.sum(hsv[r:]))
+        trunc_rows.append(
+            {
+                "r": float(r),
+                "hinf_err": hinf_err,
+                "glover_bound": glover_bound,
+                "bound_holds": float(hinf_err <= glover_bound * (1.0 + 1e-9)),
+            }
+        )
+
+    return {
+        "open_loop_max_re": open_loop_max_re,
+        "closed_loop_max_re": closed_loop_max_re,
+        "care_res": care_res,
+        "hsv": [float(x) for x in hsv],
+        "trunc_rows": trunc_rows,
+    }
+
+
+if __name__ == "__main__":
+    print("=== Lab 10: Sylvester, Lyapunov, Diffusion SDEs & LQR/Balanced Truncation ===")
+    print("Symbolic Sylvester:", verify_sylvester_kronecker_symbolic())
+    print("Bartels-Stewart & Lyapunov:", verify_bartels_stewart_and_lyapunov())
+    diff = diffusion_sde_lyapunov_covariance_study()
+    print(f"Diffusion SDE: final_dist={diff['final_dist']:.2e}, trace_inf={diff['trace_inf']:.4f}, mc_rel_err={diff['mc_rel_err']:.4f}")
+    lqr = lqr_riccati_and_balanced_truncation_study()
+    print(f"LQR CARE: open={lqr['open_loop_max_re']:+.3f} -> closed={lqr['closed_loop_max_re']:+.3f}, res={lqr['care_res']:.2e}")
+    for row in lqr["trunc_rows"]:
+        print(f"BalTrunc r={int(row['r'])} | Hinf_err={row['hinf_err']:.2e} <= bound={row['glover_bound']:.2e}")
