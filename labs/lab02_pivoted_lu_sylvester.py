@@ -326,10 +326,11 @@ def gp_marginal_log_likelihood_woodbury(
 def mixed_precision_iterative_refinement(
     n: int = 32, cond: float = 100.0, n_steps: int = 4, seed: int = 19
 ) -> dict[str, object]:
-    """Demonstrate Carson-Higham mixed-precision LU + FP64 iterative refinement.
+    """Demonstrate iterative refinement with FP16-quantized LU factors and FP64 residuals.
 
-    Factors A in FP16 (saving memory/bandwidth) and refines x_{k+1} = x_k + d_k
-    using FP64 residuals r_k = b - A x_k solved via the cached FP16 LU factors.
+    Simulates quantized factors by rounding A to FP16, factoring in FP64, and rounding
+    the resulting L, U factors to FP16 before refining x_{k+1} = x_k + d_k with FP64
+    residuals r_k = b - A x_k.
     """
     rng = np.random.default_rng(seed)
     U, _ = np.linalg.qr(rng.standard_normal((n, n)))
@@ -339,7 +340,7 @@ def mixed_precision_iterative_refinement(
     x_true = rng.standard_normal(n)
     b = A @ x_true
 
-    # Factor in FP16 (cast back to FP64 only to apply triangular solves)
+    # Simulate quantized factors: round input to FP16, factor in FP64, round L/U to FP16
     A16 = A.astype(np.float16).astype(np.float64)
     P, L, U_fac, _ = lu_partial_pivot(A16)
     L16 = L.astype(np.float16).astype(np.float64)

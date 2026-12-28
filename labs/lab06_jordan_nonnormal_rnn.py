@@ -210,7 +210,7 @@ def constructive_jordan_weyr_and_kreiss_polyak(
         for _ in range(60):
             peak_norm = max(peak_norm, float(np.linalg.norm(cur, 2)))
             cur = cur @ Ak_mat
-        # Kreiss constant estimate (exact on real axis z > 1 for nonnegative upper-triangular A)
+        # Lower-bound estimate of Kreiss constant via finite real-axis grid z > 1
         k_vals = [(r - 1.0) * float(np.linalg.norm(np.linalg.inv(r * np.eye(k) - Ak_mat), 2)) for r in radii]
         K_A = float(max(k_vals))
         henrici = float(np.sqrt(max(0.0, np.linalg.norm(Ak_mat, "fro") ** 2 - k * (lam**2))))
