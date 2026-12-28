@@ -241,7 +241,8 @@ def orthogonal_init_depth_stability(
 ) -> dict[str, list[float] | float]:
     """Compare activation norm propagation through a deep linear network under
     Haar-orthogonal initialization (exact dynamical isometry) vs. i.i.d. Gaussian
-    initialization at slightly sub/super-critical variance scales.
+    initialization at +/-6% standard-deviation scales (0.94x and 1.06x, i.e.,
+    -11.64% and +12.36% in entry variance).
     """
     rng = np.random.default_rng(seed)
     x0 = rng.standard_normal(d)

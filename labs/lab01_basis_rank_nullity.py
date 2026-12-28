@@ -61,26 +61,26 @@ def adapted_basis_example() -> dict[str, np.ndarray | float]:
 
 
 def verify_fundamental_subspaces(A: np.ndarray, tol: float | None = None) -> dict[str, int | float | bool]:
-    """Compute exact numerical dimensions and verify orthogonality of the four subspaces."""
+    """Compute numerical dimensions and verify orthogonality of the four subspaces (real or complex A)."""
     m, n = A.shape
-    U, s, Vt = np.linalg.svd(A, full_matrices=True)
+    U, s, Vh = np.linalg.svd(A, full_matrices=True)
     if tol is None:
         tol = max(m, n) * np.finfo(float).eps * (s[0] if len(s) > 0 else 1.0)
     r = int(np.sum(s > tol))
 
     col_basis = U[:, :r]
     left_null_basis = U[:, r:]
-    row_basis = Vt[:r, :].T
-    null_basis = Vt[r:, :].T
+    row_basis = Vh[:r, :].conj().T
+    null_basis = Vh[r:, :].conj().T
 
-    # Orthogonality checks: R(A) perp N(A), C(A) perp N(A^T)
+    # Orthogonality checks: im(A^H) perp N(A), C(A) perp N(A^H)
     orth_domain = (
-        float(np.linalg.norm(row_basis.T @ null_basis, ord=np.inf))
+        float(np.linalg.norm(row_basis.conj().T @ null_basis, ord=np.inf))
         if (r > 0 and n - r > 0)
         else 0.0
     )
     orth_codomain = (
-        float(np.linalg.norm(col_basis.T @ left_null_basis, ord=np.inf))
+        float(np.linalg.norm(col_basis.conj().T @ left_null_basis, ord=np.inf))
         if (r > 0 and m - r > 0)
         else 0.0
     )
