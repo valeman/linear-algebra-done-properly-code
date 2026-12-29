@@ -66,7 +66,7 @@ def randomized_svd(
 def benchmark_rsvd_vs_exact(
     m: int = 500, n: int = 400, k: int = 16, n_repeats: int = 7, seed: int = 42
 ) -> list[dict[str, float]]:
-    """Compare exact truncated SVD against randomized SVD with BLAS warmup and median timings."""
+    """Compare exact truncated SVD against randomized SVD with equal repeats and paired sketches."""
     rng = np.random.default_rng(seed)
     U_raw, _ = np.linalg.qr(rng.standard_normal((m, n)))
     V_raw, _ = np.linalg.qr(rng.standard_normal((n, n)))
@@ -74,13 +74,14 @@ def benchmark_rsvd_vs_exact(
     sigmas = 1.0 / (idx**1.25)
     A = (U_raw * sigmas) @ V_raw.T
 
-    # Untimed BLAS/LAPACK warmup so cold caches do not invert q=0 vs q=1 timings
-    for _ in range(3):
+    # Untimed BLAS/LAPACK warmup for both exact SVD and randomized SVD
+    for _ in range(2):
+        np.linalg.svd(A, full_matrices=False)
         randomized_svd(A, k=k, oversample=8, n_power=2, seed=seed)
 
     exact_times: list[float] = []
     U_ex = s_ex = Vt_ex = None
-    for _ in range(3):
+    for _ in range(n_repeats):
         t0 = time.perf_counter()
         U_ex, s_ex, Vt_ex = np.linalg.svd(A, full_matrices=False)
         exact_times.append((time.perf_counter() - t0) * 1e3)
@@ -95,7 +96,8 @@ def benchmark_rsvd_vs_exact(
         U_r = s_r = Vt_r = None
         for _ in range(n_repeats):
             t1 = time.perf_counter()
-            U_r, s_r, Vt_r = randomized_svd(A, k=k, oversample=8, n_power=q, seed=seed + q)
+            # Pair the exact same random Gaussian sketch across q = 0, 1, 2
+            U_r, s_r, Vt_r = randomized_svd(A, k=k, oversample=8, n_power=q, seed=seed)
             rsvd_times.append((time.perf_counter() - t1) * 1e3)
         t_rsvd = float(np.median(rsvd_times))
         A_r = (U_r * s_r) @ Vt_r
@@ -104,6 +106,7 @@ def benchmark_rsvd_vs_exact(
         rows.append(
             {
                 "q": float(q),
+                "n_repeats": float(n_repeats),
                 "opt_spec": opt_spec,
                 "rsvd_spec": err_spec,
                 "spec_ratio": err_spec / opt_spec,

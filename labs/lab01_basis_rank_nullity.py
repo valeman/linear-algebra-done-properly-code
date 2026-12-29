@@ -140,7 +140,7 @@ def numerical_rank_perturbation_study(
     E = rng.standard_normal((m, n))
     E /= np.linalg.norm(E, 2)
 
-    deltas = [0.0, 1e-14, 1e-8, 1e-3]
+    deltas = [0.0, 1e-14, 1e-13, 1e-8, 1e-3]
     spectra: dict[float, np.ndarray] = {}
     ranks_std_tol: dict[float, int] = {}
     for delta in deltas:

@@ -197,9 +197,12 @@ def constructive_jordan_weyr_and_kreiss_polyak(
     ]))
 
     # 2. Discrete Kreiss constant K(A) = sup_{|z|>1} (|z|-1) ||(zI - A)^{-1}||_2 & Henrici Delta_F
+    # Real-axis grid search + bounded 1D refinement gives a sharp numerical lower estimate of K(A)
+    # (never a certified upper bound when multiplied by e * k without an independent upper bound on K).
+    from scipy.optimize import minimize_scalar
+
     kreiss_rows: list[dict[str, float]] = []
-    # Sample real/complex radii outside unit circle (for real positive A, max occurs on real z > 1)
-    radii = np.concatenate([1.0 + np.geomspace(1e-3, 5.0, 250), np.array([1e4])])
+    radii = np.concatenate([1.0 + np.geomspace(1e-5, 10.0, 500), np.array([1e4])])
     for k in (1, 2, 3, 4):
         Ak_mat = lam * np.eye(k)
         for i in range(k - 1):
@@ -210,9 +213,24 @@ def constructive_jordan_weyr_and_kreiss_polyak(
         for _ in range(60):
             peak_norm = max(peak_norm, float(np.linalg.norm(cur, 2)))
             cur = cur @ Ak_mat
-        # Lower-bound estimate of Kreiss constant via finite real-axis grid z > 1
-        k_vals = [(r - 1.0) * float(np.linalg.norm(np.linalg.inv(r * np.eye(k) - Ak_mat), 2)) for r in radii]
-        K_A = float(max(k_vals))
+        if k == 1:
+            # Exact sup_{|z|>1} (|z|-1)/|z-lam| = lim_{r->inf} (r-1)/(r-lam) = 1 for |lam| < 1
+            K_A = 1.0
+        else:
+            def _kreiss_obj(r: float, _mat: np.ndarray = Ak_mat, _k: int = k) -> float:
+                return (r - 1.0) * float(np.linalg.norm(np.linalg.inv(r * np.eye(_k) - _mat), 2))
+
+            k_vals = [_kreiss_obj(float(r)) for r in radii]
+            best_idx = int(np.argmax(k_vals))
+            lo = float(radii[max(0, best_idx - 1)])
+            hi = float(radii[min(len(radii) - 1, best_idx + 1)])
+            res = minimize_scalar(
+                lambda r: -_kreiss_obj(float(r)),
+                bounds=(lo, hi),
+                method="bounded",
+                options={"xatol": 1e-12},
+            )
+            K_A = max(float(max(k_vals)), float(-res.fun))
         henrici = float(np.sqrt(max(0.0, np.linalg.norm(Ak_mat, "fro") ** 2 - k * (lam**2))))
         kreiss_rows.append(
             {

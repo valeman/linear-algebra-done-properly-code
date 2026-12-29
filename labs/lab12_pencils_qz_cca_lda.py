@@ -27,7 +27,8 @@ def verify_regular_and_singular_pencils_symbolic() -> dict[str, object]:
     L2 = sp.Matrix([[lam, -1, 0], [0, lam, -1]])
     v_ker = sp.Matrix([1, lam, lam**2])
     ker_ok = (L2 * v_ker) == sp.zeros(2, 1)
-    # Rank of L2(z) is 2 for every complex z (no finite eigenvalues, purely singular!)
+    # Rank of L2(z) is 2 for every complex z: its last two columns have constant determinant 1!
+    det_last2 = sp.expand(L2[:, 1:].det())
     rank_at_0 = L2.subs(lam, 0).rank()
     rank_at_5 = L2.subs(lam, 5).rank()
 
@@ -36,6 +37,7 @@ def verify_regular_and_singular_pencils_symbolic() -> dict[str, object]:
         "n_finite_eigs": 1,
         "n_infinite_eigs": 2,
         "singular_kernel_ok": bool(ker_ok),
+        "singular_minor_det": int(det_last2),
         "singular_ranks": [rank_at_0, rank_at_5],
     }
 
@@ -58,16 +60,33 @@ def qz_generalized_eigen_vs_naive_inversion(eps: float = 1e-12) -> dict[str, obj
     beta = np.diag(T_qz)
     qz_recon_A = float(np.linalg.norm(Q @ S_qz @ Z.T - A, 2) / np.linalg.norm(A, 2))
     qz_recon_B = float(np.linalg.norm(Q @ T_qz @ Z.T - B, 2) / np.linalg.norm(B, 2))
-    # Extract the two finite eigenvalues (smallest |alpha/beta|) without dividing by zero
+    # Match the two intended finite eigenvalues {2.0, 5.0} explicitly (works for any eps,
+    # including eps >= 1/5 where 1/eps <= 5 would otherwise be mistaken for a finite target).
+    def _match_targets(vals: np.ndarray, targets: tuple[float, float] = (2.0, 5.0)) -> float:
+        best_cost = np.inf
+        best_err = np.inf
+        n_v = len(vals)
+        for i in range(n_v):
+            for j in range(n_v):
+                if i == j:
+                    continue
+                if not (np.isfinite(vals[i]) and np.isfinite(vals[j])):
+                    continue
+                e1 = abs(float(vals[i]) - targets[0])
+                e2 = abs(float(vals[j]) - targets[1])
+                cost = e1 + e2
+                if cost < best_cost:
+                    best_cost = cost
+                    best_err = max(e1, e2)
+        return float(best_err)
+
     ratios = np.array([a / b if abs(b) > 0 else np.inf for a, b in zip(alpha, beta)])
-    fin_idx = np.argsort(np.abs(ratios))[:2]
-    fin_qz = np.sort(ratios[fin_idx])
-    err_fin_qz = float(np.max(np.abs(fin_qz - np.array([2.0, 5.0]))))
+    err_fin_qz = _match_targets(ratios)
 
     # 2) Naive B^{-1} A (fails catastrophically as eps -> 0 due to ||B^{-1}|| ~ 1/eps)
     M_naive = sla.solve(B, A)
-    eigs_naive = np.sort(np.real(np.linalg.eigvals(M_naive)))[:2]
-    err_fin_naive = float(np.max(np.abs(eigs_naive - np.array([2.0, 5.0]))))
+    eigs_naive = np.real(np.linalg.eigvals(M_naive))
+    err_fin_naive = _match_targets(eigs_naive)
 
     return {
         "eps": eps,
@@ -81,8 +100,8 @@ def qz_generalized_eigen_vs_naive_inversion(eps: float = 1e-12) -> dict[str, obj
 
 def cca_and_fisher_lda_ml_study(n_samples: int = 400, seed: int = 17) -> dict[str, object]:
     """Verify two flagship ML generalized eigenproblems:
-    1. Canonical Correlation Analysis (CCA): shared latent multimodal subspace recovery
-       via generalized eigenproblem [[0, S_xy], [S_yx, 0]] u = rho [[S_xx, 0], [0, S_yy]] u
+    1. Canonical Correlation Analysis (CCA): empirical canonical correlation spectrum and
+       solver parity via generalized eigenproblem [[0, S_xy], [S_yx, 0]] u = rho [[S_xx, 0], [0, S_yy]] u
        (with Tikhonov ridge regularization + exact whitening).
     2. Fisher Linear Discriminant Analysis (LDA): S_B w = lambda S_W w separating 3 classes
        in R^6 into a 2D optimal discriminant subspace.

@@ -40,14 +40,17 @@ def verify_spectral_theorem_symbolic() -> dict[str, object]:
 
 def power_vs_rayleigh_quotient_iteration(n: int = 8, seed: int = 17) -> dict[str, list[float] | float]:
     """Compare linear convergence of Power Iteration vs. cubic convergence of Rayleigh Quotient Iteration."""
+    if n < 2:
+        raise ValueError("Dimension n must be at least 2.")
     rng = np.random.default_rng(seed)
     Q, _ = np.linalg.qr(rng.standard_normal((n, n)))
-    eigs = np.array([10.0, 7.5, 5.0, 3.5, 2.0, 1.2, 0.8, 0.3])
+    base_eigs = np.array([10.0, 7.5, 5.0, 3.5, 2.0, 1.2, 0.8, 0.3])
+    eigs = base_eigs[:n] if n <= len(base_eigs) else np.geomspace(10.0, 0.3, n)
     A = (Q * eigs) @ Q.T
-    lam_true = eigs[0]
+    lam_true = float(eigs[0])
 
     # Starting vector close enough to dominant eigenvector for RQI to converge to lam_true
-    v0 = Q[:, 0] + 0.35 * Q[:, 1] + 0.2 * Q[:, 2]
+    v0 = Q[:, 0] + 0.35 * Q[:, 1] + (0.2 * Q[:, 2] if n >= 3 else 0.0)
     v0 /= np.linalg.norm(v0)
 
     # Power iteration (25 steps)
@@ -92,11 +95,13 @@ def gnn_laplacian_spectral_clustering_and_oversmoothing(
 ) -> dict[str, object]:
     """Build a 2-community graph, verify Fiedler spectral clustering and GNN oversmoothing.
 
-    Normalized Laplacian: L_sym = I - D^{-1/2} A D^{-1/2}
-    Normalized GNN propagation: A_tilde = D^{-1/2} A D^{-1/2} = I - L_sym.
+    Normalized Laplacian: L_sym = I - D_hat^{-1/2} A_hat D_hat^{-1/2}
+    Normalized GNN propagation: A_tilde = D_hat^{-1/2} A_hat D_hat^{-1/2} = I - L_sym.
     Repeated propagation X^{(l)} = A_tilde^l X^{(0)} decays Dirichlet energy
         E(X) = tr(X^T L_sym X)
-    exponentially at rate (1 - lambda_2(L_sym))^{2 l} (oversmoothing).
+    exponentially at worst-case rate max(|mu_2|, |mu_n|)^{2 l} (oversmoothing),
+    where mu_i = 1 - lambda_i(L_sym), while the algebraic second eigenvalue
+    lambda_2(L_sym) (Fiedler value) governs spectral clustering.
     """
     rng = np.random.default_rng(seed)
     n = 2 * n_per_cluster
@@ -129,15 +134,20 @@ def gnn_laplacian_spectral_clustering_and_oversmoothing(
         energies.append(e_dir)
         X = A_tilde @ X
 
-    # Spectral radius of non-trivial component is mu_2 = 1 - lambda_2(L_sym)
+    # Worst-case nontrivial propagation rate is max(|mu_2|, |mu_n|); lambda_2 governs Fiedler clustering
     lambda_2 = float(evals[1])
+    lambda_n = float(evals[-1])
     mu_2 = 1.0 - lambda_2
+    mu_n = 1.0 - lambda_n
+    nontrivial_spectral_radius = max(abs(mu_2), abs(mu_n))
 
     return {
         "n_nodes": n,
         "lambda_1_L": float(evals[0]),
         "lambda_2_fiedler": lambda_2,
         "mu_2_propagation": mu_2,
+        "mu_n_propagation": mu_n,
+        "nontrivial_spectral_radius": nontrivial_spectral_radius,
         "spectral_clustering_acc": acc,
         "energies": energies,
         "energy_ratio_final": energies[-1] / energies[0],

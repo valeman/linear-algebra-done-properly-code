@@ -53,66 +53,109 @@ def conjugate_gradient(
     M_inv: np.ndarray | None = None,
     max_iter: int = 80,
     x_true: np.ndarray | None = None,
+    tol: float = 1e-14,
 ) -> tuple[np.ndarray, list[float], list[float]]:
     """Run (Preconditioned) Conjugate Gradient on SPD A x = b, tracking relative residual
-    and (when x_true is provided) exact relative A-norm error ||x_k - x*||_A / ||x_0 - x*||_A.
+    ||r_k||_2 / ||b||_2 and (when x_true is provided) exact relative A-norm error
+    ||x_k - x*||_A / ||x_0 - x*||_A.
     """
     n = b.shape[0]
     x = np.zeros(n, dtype=float)
+    b_norm = float(np.linalg.norm(b))
+    if b_norm == 0.0:
+        return x, [0.0], ([0.0] if x_true is not None else [])
+
     r = b - A @ x
     z = r if M_inv is None else (M_inv @ r)
     p = z.copy()
     rz = float(np.dot(r, z))
-    b_norm = float(np.linalg.norm(b))
-    rel_res = [float(np.linalg.norm(r)) / b_norm]
-    e0_a = float(np.sqrt(max(float(x_true @ (A @ x_true)), 1e-30))) if x_true is not None else 1.0
-    a_errs = [1.0] if x_true is not None else []
+    r_rel = float(np.linalg.norm(r)) / b_norm
+    rel_res = [r_rel]
+    if x_true is not None:
+        e0_sq = float(x_true @ (A @ x_true))
+        e0_a = float(np.sqrt(e0_sq)) if e0_sq > 0.0 else 0.0
+        a_errs = [1.0 if e0_a > 0.0 else 0.0]
+    else:
+        e0_a = 1.0
+        a_errs = []
+
+    if r_rel <= tol:
+        return x, rel_res, a_errs
+
     for _ in range(max_iter):
         Ap = A @ p
         pAp = float(np.dot(p, Ap))
-        if pAp <= 1e-30:
+        if pAp <= 0.0 or not np.isfinite(pAp):
             break
         alpha = rz / pAp
         x = x + alpha * p
         r = r - alpha * Ap
-        rel_res.append(float(np.linalg.norm(r)) / b_norm)
+        r_rel = float(np.linalg.norm(r)) / b_norm
+        rel_res.append(r_rel)
         if x_true is not None:
             e = x - x_true
-            a_errs.append(max(float(np.sqrt(max(float(e @ (A @ e)), 0.0))) / e0_a, 1e-16))
-        if rel_res[-1] < 1e-14:
+            if e0_a > 0.0:
+                a_errs.append(max(float(np.sqrt(max(float(e @ (A @ e)), 0.0))) / e0_a, 1e-16))
+            else:
+                a_errs.append(0.0)
+        if r_rel <= tol:
             break
         z = r if M_inv is None else (M_inv @ r)
         rz_new = float(np.dot(r, z))
+        if rz_new <= 0.0 or not np.isfinite(rz_new):
+            break
         beta = rz_new / rz
         p = z + beta * p
         rz = rz_new
+
+    # Verify true residual at exit against the original system
+    true_rel = float(np.linalg.norm(b - A @ x)) / b_norm
+    rel_res[-1] = true_rel
     return x, rel_res, a_errs
 
 
-def gmres_arnoldi(A: np.ndarray, b: np.ndarray, max_iter: int = 40) -> tuple[np.ndarray, list[float]]:
-    """Full GMRES via Modified Gram-Schmidt Arnoldi factorization A Q_k = Q_{k+1} H_{k+1,k}."""
+def gmres_arnoldi(
+    A: np.ndarray, b: np.ndarray, max_iter: int = 40, tol: float = 1e-14
+) -> tuple[np.ndarray, list[float]]:
+    """Full GMRES via Modified Gram-Schmidt Arnoldi factorization A Q_k = Q_{k+1} H_{k+1,k}
+    with scale-invariant Arnoldi breakdown detection and true-residual verification.
+    """
     n = b.shape[0]
+    x = np.zeros(n, dtype=float)
     b_norm = float(np.linalg.norm(b))
-    Q = np.zeros((n, max_iter + 1), dtype=float)
-    H = np.zeros((max_iter + 1, max_iter), dtype=float)
+    if b_norm == 0.0:
+        return x, [0.0]
+
+    m_cap = min(max_iter, n)
+    Q = np.zeros((n, m_cap + 1), dtype=float)
+    H = np.zeros((m_cap + 1, m_cap), dtype=float)
     Q[:, 0] = b / b_norm
     rel_res = [1.0]
-    x = np.zeros(n, dtype=float)
-    for k in range(max_iter):
+
+    for k in range(m_cap):
         v = A @ Q[:, k]
+        v_raw_norm = float(np.linalg.norm(v))
         for j in range(k + 1):
             H[j, k] = float(np.dot(Q[:, j], v))
             v = v - H[j, k] * Q[:, j]
-        H[k + 1, k] = float(np.linalg.norm(v))
-        if H[k + 1, k] > 1e-14:
-            Q[:, k + 1] = v / H[k + 1, k]
+        h_next = float(np.linalg.norm(v))
+        H[k + 1, k] = h_next
+        breakdown = (v_raw_norm == 0.0) or (h_next <= 1e-14 * v_raw_norm)
+        if not breakdown:
+            Q[:, k + 1] = v / h_next
+
         e1 = np.zeros(k + 2, dtype=float)
         e1[0] = b_norm
-        y, *_ = np.linalg.lstsq(H[: k + 2, : k + 1], e1, rcond=None)
+        if breakdown:
+            # Invariant subspace reached (happy or singular breakdown): solve reduced system
+            H_sub = H[: k + 1, : k + 1]
+            y, *_ = np.linalg.lstsq(H_sub, e1[: k + 1], rcond=None)
+        else:
+            y, *_ = np.linalg.lstsq(H[: k + 2, : k + 1], e1, rcond=None)
         x = Q[:, : k + 1] @ y
         r_norm = float(np.linalg.norm(b - A @ x)) / b_norm
-        rel_res.append(max(r_norm, 1e-16))
-        if r_norm < 1e-14:
+        rel_res.append(r_norm)
+        if r_norm <= tol or breakdown:
             break
     return x, rel_res
 
@@ -168,22 +211,29 @@ def cg_preconditioning_and_gmres_study(n: int = 80, seed: int = 17) -> dict[str,
 
 
 def lanczos_tridiag(mat: np.ndarray, v0: np.ndarray, m: int) -> tuple[np.ndarray, np.ndarray]:
-    """Run m steps of symmetric Lanczos tridiagonalization starting from vector v0."""
+    """Run up to m steps of symmetric Lanczos tridiagonalization starting from vector v0
+    with scale-invariant invariant-subspace breakdown detection.
+    """
+    v0_norm = float(np.linalg.norm(v0))
+    if v0_norm == 0.0 or m <= 0:
+        return np.zeros(0, dtype=float), np.zeros(0, dtype=float)
     alphas = np.zeros(m, dtype=float)
     betas = np.zeros(m - 1, dtype=float)
-    q_prev = np.zeros_like(v0)
-    q = v0 / np.linalg.norm(v0)
+    q_prev = np.zeros_like(v0, dtype=float)
+    q = v0.astype(float) / v0_norm
     for j in range(m):
         w = mat @ q
+        w_raw_norm = float(np.linalg.norm(w))
         if j > 0:
             w = w - betas[j - 1] * q_prev
         alphas[j] = float(np.dot(q, w))
         w = w - alphas[j] * q
         if j < m - 1:
             b_val = float(np.linalg.norm(w))
-            betas[j] = b_val
-            if b_val < 1e-14:
+            scale = max(w_raw_norm, abs(alphas[j]), betas[j - 1] if j > 0 else 0.0)
+            if b_val == 0.0 or (scale > 0.0 and b_val <= 1e-14 * scale):
                 return alphas[: j + 1], betas[:j]
+            betas[j] = b_val
             q_prev = q
             q = w / b_val
     return alphas, betas
@@ -213,7 +263,9 @@ def stochastic_lanczos_quadrature_study(
         al, be = lanczos_tridiag(H, v, m_lanczos)
         theta, S = sla.eigh_tridiagonal(al, be)
         weights = S[0, :] ** 2
-        est_probes.append(float(n * np.sum(weights * np.log(np.maximum(theta, 1e-12)))))
+        if np.any(theta <= 0.0):
+            raise ValueError("Nonpositive Lanczos Ritz value encountered for SPD log-det.")
+        est_probes.append(float(n * np.sum(weights * np.log(theta))))
         all_nodes.append(theta)
         all_weights.append(weights)
 

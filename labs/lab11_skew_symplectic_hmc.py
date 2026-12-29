@@ -134,11 +134,14 @@ def symplectic_hmc_vs_euler_study(h: float = 0.08, n_steps: int = 220) -> dict[s
         pr += (h / 6.0) * (k1p + 2 * k2p + 2 * k3p + k4p)
         H_rk4.append(hamiltonian(qr, pr))
 
-    # HMC Metropolis acceptance probability exp(-max(0, dH)) at terminal step
+    # Leapfrog is volume-preserving and time-reversible, so min(1, exp(-dH)) is a valid HMC
+    # Metropolis acceptance probability. Explicit Euler is neither volume-preserving nor
+    # reversible and lacks Jacobian correction, so exp(-max(0, dH)) is only a Metropolis
+    # energy factor, not a valid HMC acceptance probability.
     dH_euler_max = float(np.max(np.abs(np.array(H_euler) - H0)))
     dH_leap_max = float(np.max(np.abs(np.array(H_leap) - H0)))
     hmc_accept_leap = float(np.min(np.exp(-np.maximum(0.0, np.array(H_leap) - H0))))
-    hmc_accept_euler = float(np.exp(-max(0.0, H_euler[-1] - H0)))
+    euler_energy_factor_end = float(np.exp(-max(0.0, H_euler[-1] - H0)))
 
     return {
         "h": h,
@@ -152,7 +155,7 @@ def symplectic_hmc_vs_euler_study(h: float = 0.08, n_steps: int = 220) -> dict[s
         "dH_euler_max": dH_euler_max,
         "dH_leap_max": dH_leap_max,
         "hmc_accept_leap_min": hmc_accept_leap,
-        "hmc_accept_euler_end": hmc_accept_euler,
+        "euler_energy_factor_end": euler_energy_factor_end,
     }
 
 
@@ -217,5 +220,10 @@ if __name__ == "__main__":
     cay = cayley_orthogonal_layer_and_rnn_study()
     print(f"Cayley RNN: orth_err={cay['orth_err_cay']:.2e}, det={cay['det_cay']:.6f}, final_err={cay['cay_final_err']:.2e}, nonnorm_peak={cay['nonnorm_peak']:.2f}")
     hmc = symplectic_hmc_vs_euler_study()
-    print(f"HMC Leapfrog max |dH|={hmc['dH_leap_max']:.4e} (min accept={hmc['hmc_accept_leap_min']:.4f}) vs Euler max |dH|={hmc['dH_euler_max']:.2e} (end accept={hmc['hmc_accept_euler_end']:.2e})")
+    print(
+        f"HMC Leapfrog max |dH|={hmc['dH_leap_max']:.4e} "
+        f"(min HMC accept={hmc['hmc_accept_leap_min']:.4f}) vs "
+        f"Euler max |dH|={hmc['dH_euler_max']:.2e} "
+        f"(Metropolis energy factor={hmc['euler_energy_factor_end']:.2e}, not a valid HMC accept prob)"
+    )
     print("Lorentz Hyperboloid & Projective Epipolar:", verify_lorentz_hyperboloid_and_projective_epipolar())

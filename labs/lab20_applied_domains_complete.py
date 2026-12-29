@@ -174,7 +174,9 @@ def verify_cochran_qrdrls_admm_mds_procrustes(seed: int = 2002) -> dict[str, flo
 def verify_nmf_quantum_rodrigues_graphs_ts(seed: int = 2003) -> dict[str, float]:
     rng = np.random.default_rng(seed)
 
-    # 1. Lee-Seung NMF monotone decrease & nonnegativity
+    # 1. Exact unmodified Lee-Seung NMF monotone decrease at every half-step
+    #    (strictly positive V, W, H guarantees strictly positive denominators;
+    #    denominator floors/additive constants are separate heuristics that can break monotonicity)
     W_t = rng.uniform(0.1, 1.0, (20, 3))
     H_t = rng.uniform(0.1, 1.0, (3, 15))
     V_mat = W_t @ H_t
@@ -184,12 +186,16 @@ def verify_nmf_quantum_rodrigues_graphs_ts(seed: int = 2003) -> dict[str, float]
     monotone_ok = True
     prev = err_init
     for _ in range(120):
-        H = H * ((W.T @ V_mat) / (W.T @ W @ H + 1e-12))
-        W = W * ((V_mat @ H.T) / (W @ H @ H.T + 1e-12))
-        cur = float(np.linalg.norm(V_mat - W @ H, "fro"))
-        if cur > prev + 1e-10:
+        H = H * ((W.T @ V_mat) / (W.T @ W @ H))
+        cur_h = float(np.linalg.norm(V_mat - W @ H, "fro"))
+        if cur_h > prev + 1e-12:
             monotone_ok = False
-        prev = cur
+        prev = cur_h
+        W = W * ((V_mat @ H.T) / (W @ H @ H.T))
+        cur_w = float(np.linalg.norm(V_mat - W @ H, "fro"))
+        if cur_w > prev + 1e-12:
+            monotone_ok = False
+        prev = cur_w
     nmf_final_rel = prev / float(np.linalg.norm(V_mat, "fro"))
 
     # 2. Quantum Schmidt Decomposition (= SVD), Partial Trace & von Neumann Entropy of Bell State

@@ -183,7 +183,7 @@ def lqr_riccati_and_balanced_truncation_study() -> dict[str, object]:
 
     freqs = np.geomspace(1e-2, 1e2, 200)
     G_full_c = np.array([(C_s @ sla.solve(1j * w * np.eye(n_ssm) - A_s, B_s))[0, 0] for w in freqs])
-    for r in [1, 2, 3, 4, 6]:
+    for r in [1, 2, 3, 4, 5, 6]:
         Ar, Br, Cr = A_bal[:r, :r], B_bal[:r, :], C_bal[:, :r]
         G_r = np.array([(Cr @ sla.solve(1j * w * np.eye(r) - Ar, Br))[0, 0] for w in freqs])
         hinf_err = float(np.max(np.abs(G_full_c - G_r)))

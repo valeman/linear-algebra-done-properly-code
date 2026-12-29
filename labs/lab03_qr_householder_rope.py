@@ -40,24 +40,30 @@ def modified_gram_schmidt(A: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def householder_qr(A: np.ndarray, positive_diag: bool = True) -> tuple[np.ndarray, np.ndarray]:
-    """Householder reflection QR factorization (unconditionally backward stable).
+    """Scale-safe Householder reflection reduced QR factorization (backward stable in float64).
 
-    When positive_diag=True (default), enforces R[k, k] >= 0 via diagonal sign flip
-    (Mezzadri normalization), yielding the unique reduced QR factorization.
+    Normalizing each active column by its max-entry scale avoids intermediate norm overflow
+    or underflow on extreme-magnitude inputs (e.g., 1e200 or 1e-200). When positive_diag=True
+    (default), enforces R[k, k] >= 0 via diagonal sign flip (Mezzadri normalization), yielding
+    the unique reduced QR factorization when A has full column rank (for m > n, full m x m
+    orthogonal completions Q remain non-unique on the orthogonal complement of col(A)).
     """
     m, n = A.shape
     R = A.astype(float).copy()
     Q = np.eye(m, dtype=float)
     for k in range(min(m, n)):
         x = R[k:, k]
-        norm_x = float(np.linalg.norm(x))
-        if norm_x == 0.0:
+        scale = float(np.max(np.abs(x)))
+        if scale == 0.0:
             continue
-        sign = 1.0 if x[0] >= 0.0 else -1.0
-        v = x.copy()
+        x_scaled = x / scale
+        norm_x = float(np.linalg.norm(x_scaled))
+        sign = 1.0 if x_scaled[0] >= 0.0 else -1.0
+        v = x_scaled.copy()
         v[0] += sign * norm_x
         v /= np.linalg.norm(v)
         R[k:, k:] -= 2.0 * np.outer(v, v @ R[k:, k:])
+        R[k + 1 :, k] = 0.0
         Q[:, k:] -= 2.0 * np.outer(Q[:, k:] @ v, v)
     Q_red, R_red = Q[:, :n], R[:n, :n]
     if positive_diag:

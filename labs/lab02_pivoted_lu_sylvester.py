@@ -25,7 +25,12 @@ def lu_naive(A: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def lu_partial_pivot(A: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
-    """Gaussian elimination with partial pivoting: P A = L U, returning swap count."""
+    """Numerical IEEE-754 float64 Gaussian elimination with partial pivoting: P A = L U.
+
+    Note: Converting inputs to float64 can lose precision on large integers (e.g., 2**53 + 1),
+    so (-1)**swaps * prod(diag(U)) is a numerical determinant estimate rather than an exact
+    integer/rational determinant.
+    """
     n = A.shape[0]
     U = A.astype(float).copy()
     L = np.eye(n, dtype=float)
@@ -259,7 +264,11 @@ def verify_sylvester_rank_k_speedup(
 
 
 def determinant_from_plu(A: np.ndarray) -> float:
-    """Compute det(A) via (-1)^swaps * prod(diag(U)) from partial-pivoted LU."""
+    """Estimate det(A) in IEEE-754 float64 via (-1)^swaps * prod(diag(U)) from partial-pivoted LU.
+
+    Exact in exact arithmetic; in float64 it is subject to input-conversion rounding,
+    cancellation, and overflow/underflow for large matrices (prefer slogdet at scale).
+    """
     _, _, U, swaps = lu_partial_pivot(A)
     return float(((-1) ** swaps) * np.prod(np.diag(U)))
 
