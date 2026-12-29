@@ -5,6 +5,8 @@ Companion executable laboratory for Chapter 3 of
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import sympy as sp
 
@@ -42,10 +44,10 @@ def modified_gram_schmidt(A: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def householder_qr(A: np.ndarray, positive_diag: bool = True) -> tuple[np.ndarray, np.ndarray]:
     """Scale-safe Householder reflection reduced QR factorization (backward stable in float64).
 
-    Normalizing each active column by its max-entry scale and scaling each column of the trailing
-    submatrix during the reflector update avoids intermediate norm and doubled outer-product
-    overflow or underflow on extreme-magnitude inputs (e.g., 1e-200, 1e200, or [1e308]), provided
-    the final reflected column norms remain representable in float64. When positive_diag=True
+    Uses an overflow-safe hypot reduction for each active column norm, assigns the reflected
+    active diagonal directly, and applies power-of-two range guards on trailing columns only
+    near float64 overflow/underflow limits so intermediate reflections avoid spurious overflow
+    while mixed-scale columns preserve small subdiagonal entries. When positive_diag=True
     (default), enforces R[k, k] >= 0 via diagonal sign flip (Mezzadri normalization), yielding
     the unique reduced QR factorization when A has full column rank (for m > n, full m x m
     orthogonal completions Q remain non-unique on the orthogonal complement of col(A)).
@@ -53,25 +55,43 @@ def householder_qr(A: np.ndarray, positive_diag: bool = True) -> tuple[np.ndarra
     m, n = A.shape
     R = A.astype(float).copy()
     Q = np.eye(m, dtype=float)
+    fmax = float(np.finfo(float).max)
+    fmin = float(np.finfo(float).tiny)
+    shift = max(8, int(math.ceil(math.log2(max(4.0 * m, 4.0)))) + 2)
+    hi_guard = fmax / float(1 << shift)
+    lo_guard = fmin * float(1 << shift)
     for k in range(min(m, n)):
         x = R[k:, k]
-        scale = float(np.max(np.abs(x)))
-        if scale == 0.0:
+        if not np.any(x[1:]):
             continue
+        active_norm = math.hypot(*x)
+        scale = float(np.max(np.abs(x)))
         x_scaled = x / scale
-        norm_x = float(np.linalg.norm(x_scaled))
+        norm_x = math.hypot(*x_scaled)
         sign = 1.0 if x_scaled[0] >= 0.0 else -1.0
         v = x_scaled.copy()
         v[0] += sign * norm_x
-        v /= np.linalg.norm(v)
-        # Scale each trailing column independently so 2 * v (v^T R_sub) cannot overflow near float_max
-        sub = R[k:, k:]
-        col_scales = np.max(np.abs(sub), axis=0)
-        safe_scales = np.where(col_scales > 0.0, col_scales, 1.0)
-        sub_scaled = sub / safe_scales[None, :]
-        sub_scaled -= 2.0 * np.outer(v, v @ sub_scaled)
-        R[k:, k:] = sub_scaled * safe_scales[None, :]
+        v /= math.hypot(*v)
+        R[k, k] = -sign * active_norm
         R[k + 1 :, k] = 0.0
+        for j in range(k + 1, n):
+            col = R[k:, j]
+            cmax = float(np.max(np.abs(col)))
+            if cmax == 0.0:
+                continue
+            if cmax > hi_guard:
+                col_s = np.ldexp(col, -shift)
+                col_s = col_s - 2.0 * v * float(v @ col_s)
+                if math.isfinite(math.hypot(*col)):
+                    lim = np.ldexp(fmax, -shift)
+                    col_s = np.clip(col_s, -lim, lim)
+                R[k:, j] = np.ldexp(col_s, shift)
+            elif cmax < lo_guard:
+                col_s = np.ldexp(col, shift)
+                col_s = col_s - 2.0 * v * float(v @ col_s)
+                R[k:, j] = np.ldexp(col_s, -shift)
+            else:
+                R[k:, j] = col - 2.0 * v * float(v @ col)
         Q[:, k:] -= 2.0 * np.outer(Q[:, k:] @ v, v)
     Q_red, R_red = Q[:, :n], R[:n, :n]
     if positive_diag:

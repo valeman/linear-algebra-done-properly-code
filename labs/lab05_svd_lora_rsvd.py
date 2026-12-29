@@ -47,26 +47,30 @@ def verify_eckart_young_and_penrose(m: int = 40, n: int = 30, k: int = 6, seed: 
 def randomized_svd(
     A: np.ndarray, k: int, oversample: int = 8, n_power: int = 2, seed: int = 0
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Halko-Martinsson-Tropp randomized SVD with subspace power iteration."""
+    """Halko-Martinsson-Tropp randomized SVD with subspace power iteration (real or complex A)."""
     rng = np.random.default_rng(seed)
     m, n = A.shape
     l_dim = min(k + oversample, min(m, n))
-    Omega = rng.standard_normal((n, l_dim))
+    if np.iscomplexobj(A):
+        Omega = (rng.standard_normal((n, l_dim)) + 1j * rng.standard_normal((n, l_dim))) / np.sqrt(2.0)
+    else:
+        Omega = rng.standard_normal((n, l_dim))
     Y = A @ Omega
     Q, _ = np.linalg.qr(Y, mode="reduced")
+    A_H = A.conj().T
     for _ in range(n_power):
-        Z, _ = np.linalg.qr(A.T @ Q, mode="reduced")
+        Z, _ = np.linalg.qr(A_H @ Q, mode="reduced")
         Q, _ = np.linalg.qr(A @ Z, mode="reduced")
-    B = Q.T @ A
-    Ub, s, Vt = np.linalg.svd(B, full_matrices=False)
+    B = Q.conj().T @ A
+    Ub, s, Vh = np.linalg.svd(B, full_matrices=False)
     U = Q @ Ub
-    return U[:, :k], s[:k], Vt[:k, :]
+    return U[:, :k], s[:k], Vh[:k, :]
 
 
 def benchmark_rsvd_vs_exact(
     m: int = 500, n: int = 400, k: int = 16, n_repeats: int = 7, seed: int = 42
 ) -> list[dict[str, float]]:
-    """Compare exact truncated SVD against randomized SVD with equal repeats and paired sketches."""
+    """Compare exact thin SVD (full_matrices=False, all min(m,n) singular values) vs randomized SVD."""
     rng = np.random.default_rng(seed)
     U_raw, _ = np.linalg.qr(rng.standard_normal((m, n)))
     V_raw, _ = np.linalg.qr(rng.standard_normal((n, n)))
@@ -74,7 +78,7 @@ def benchmark_rsvd_vs_exact(
     sigmas = 1.0 / (idx**1.25)
     A = (U_raw * sigmas) @ V_raw.T
 
-    # Untimed BLAS/LAPACK warmup for both exact SVD and randomized SVD
+    # Untimed BLAS/LAPACK warmup for both exact thin SVD (full_matrices=False) and randomized SVD
     for _ in range(2):
         np.linalg.svd(A, full_matrices=False)
         randomized_svd(A, k=k, oversample=8, n_power=2, seed=seed)
@@ -83,6 +87,7 @@ def benchmark_rsvd_vs_exact(
     U_ex = s_ex = Vt_ex = None
     for _ in range(n_repeats):
         t0 = time.perf_counter()
+        # Exact thin SVD: computes m x min(m, n) left factor and all min(m, n) singular values
         U_ex, s_ex, Vt_ex = np.linalg.svd(A, full_matrices=False)
         exact_times.append((time.perf_counter() - t0) * 1e3)
     t_exact = float(np.median(exact_times))

@@ -48,24 +48,110 @@ def verify_cg_finite_termination_symbolic() -> dict[str, object]:
     }
 
 
-def _pow2_scale(val: float) -> float:
-    """Return an exact power of two s such that 0.5 <= val / s < 1.0 (zero mantissa rounding)."""
+def _frexp_exp(val: float) -> int:
+    """Return integer exponent e from math.frexp(val) so 0.5 <= ldexp(val, -e) < 1.0."""
     _, exp = math.frexp(val)
-    return math.ldexp(1.0, exp)
+    return int(exp)
+
+
+def _ldexp_safe(arr: np.ndarray, exp: int) -> np.ndarray:
+    """Exact power-of-two scaling arr * 2**exp via integer exponent shifts only."""
+    out = np.asarray(arr, dtype=float).copy()
+    if exp == 0 or out.size == 0:
+        return out
+    rem = int(exp)
+    with np.errstate(over="ignore", under="ignore"):
+        while rem != 0:
+            step = max(-1022, min(1022, rem))
+            out = np.ldexp(out, step)
+            rem -= step
+    return out
+
+
+def _scaled_norm_exp(v: np.ndarray) -> tuple[float, int]:
+    """Return (norm_unit, exp) such that ||v||_2 = norm_unit * 2**exp without overflow/underflow."""
+    arr = np.asarray(v, dtype=float)
+    if arr.size == 0:
+        return 0.0, 0
+    if not np.all(np.isfinite(arr)):
+        return float(np.linalg.norm(arr)), 0
+    m = float(np.max(np.abs(arr)))
+    if m == 0.0:
+        return 0.0, 0
+    exp = _frexp_exp(m)
+    scaled = _ldexp_safe(arr, -exp)
+    return float(np.sqrt(np.dot(scaled, scaled))), exp
 
 
 def _scaled_norm(v: np.ndarray) -> float:
-    """Overflow/underflow-safe Euclidean norm via max-abs scaling."""
-    arr = np.asarray(v, dtype=float)
-    if arr.size == 0:
-        return 0.0
-    m = float(np.max(np.abs(arr)))
-    if m == 0.0:
-        return 0.0
-    if not np.isfinite(m):
-        return float(np.linalg.norm(arr))
-    scaled = arr / _pow2_scale(m)
-    return _pow2_scale(m) * float(np.sqrt(np.dot(scaled, scaled)))
+    """Overflow/underflow-safe Euclidean norm via integer-exponent scaling."""
+    norm_u, exp = _scaled_norm_exp(v)
+    if norm_u == 0.0 or not math.isfinite(norm_u):
+        return norm_u
+    return float(_ldexp_safe(np.array([norm_u], dtype=float), exp)[0])
+
+
+def _true_rel_residual(
+    A_n: np.ndarray,
+    e_A: int,
+    x: np.ndarray,
+    b_n: np.ndarray,
+    e_b: int,
+    b_n_norm: float,
+    tol: float = 1e-14,
+) -> float:
+    """Overflow/underflow-safe true relative residual ||b - A x||_2 / ||b||_2 on final finite x.
+
+    Uses exact power-of-two exponent shifts (zero mantissa rounding) and checks compensated
+    FMA/fsum dot products near tolerance to prevent catastrophic cancellation from masking
+    residuals above tol.
+    """
+    if not np.all(np.isfinite(x)):
+        return math.inf
+    x_max = float(np.max(np.abs(x))) if x.size else 0.0
+    if x_max == 0.0:
+        return 1.0
+    e_x = _frexp_exp(x_max)
+    x_u = _ldexp_safe(x, -e_x)
+    e_ax = e_A + e_x
+    e_ref = max(e_b, e_ax)
+
+    ax_u = A_n @ x_u
+    res_u = _ldexp_safe(b_n, e_b - e_ref) - _ldexp_safe(ax_u, e_ax - e_ref)
+    res_norm_u, e_res_u = _scaled_norm_exp(res_u)
+    rel_fp64 = float(_ldexp_safe(np.array([res_norm_u / b_n_norm], dtype=float), (e_ref - e_b) + e_res_u)[0])
+
+    # When A*x and b are at comparable scale and fp64 residual is near/below tol, verify
+    # with error-free TwoProd (math.fma) + math.fsum so cancellation cannot hide error > tol.
+    n = b_n.shape[0]
+    if abs(e_b - e_ax) <= 60 and n <= 256 and rel_fp64 <= max(100.0 * tol, 1e-10):
+        b_at_ax = _ldexp_safe(b_n, e_b - e_ax)
+        r_comp = np.empty(n, dtype=float)
+        has_fma = hasattr(math, "fma")
+        for i in range(n):
+            terms = [-float(b_at_ax[i])]
+            row = A_n[i]
+            for j in range(n):
+                aij = float(row[j])
+                xj = float(x_u[j])
+                p = aij * xj
+                if has_fma:
+                    err = math.fma(aij, xj, -p)
+                else:
+                    c = 134217729.0 * aij
+                    a_hi = c - (c - aij)
+                    a_lo = aij - a_hi
+                    c = 134217729.0 * xj
+                    x_hi = c - (c - xj)
+                    x_lo = xj - x_hi
+                    err = ((a_hi * x_hi - p) + a_hi * x_lo + a_lo * x_hi) + a_lo * x_lo
+                terms.append(p)
+                terms.append(err)
+            r_comp[i] = math.fsum(terms)
+        c_norm_u, e_c = _scaled_norm_exp(r_comp)
+        rel_comp = float(_ldexp_safe(np.array([c_norm_u / b_n_norm], dtype=float), (e_ax - e_b) + e_c)[0])
+        return max(rel_fp64, rel_comp)
+    return rel_fp64
 
 
 def conjugate_gradient(
@@ -78,8 +164,9 @@ def conjugate_gradient(
     return_status: bool = False,
 ) -> tuple[np.ndarray, list[float], list[float]] | tuple[np.ndarray, list[float], list[float], str]:
     """Run (Preconditioned) Conjugate Gradient on SPD A x = b with componentwise zero check,
-    power-of-two overflow/underflow-safe input scaling, true relative residual verification,
-    and distinct exit status ('converged', 'breakdown', or 'max_iter' when return_status=True).
+    integer-exponent power-of-two scaling, true relative residual verification on the final
+    finite iterate, and explicit exit status ('converged', 'stagnated', 'overflow',
+    'breakdown', 'nonfinite', or 'max_iter' when return_status=True).
     """
     A_arr = np.asarray(A, dtype=float)
     b_arr = np.asarray(b, dtype=float)
@@ -91,26 +178,35 @@ def conjugate_gradient(
     ) -> tuple[np.ndarray, list[float], list[float]] | tuple[np.ndarray, list[float], list[float], str]:
         return (x_out, res_hist, a_hist, status) if return_status else (x_out, res_hist, a_hist)
 
+    if not (np.all(np.isfinite(A_arr)) and np.all(np.isfinite(b_arr))):
+        return _pack(x, [math.nan], ([math.nan] if x_true is not None else []), "nonfinite")
+
     if np.all(b_arr == 0.0):
         return _pack(x, [0.0], ([0.0] if x_true is not None else []), "converged")
 
-    b_norm = _scaled_norm(b_arr)
-    b_pow = _pow2_scale(b_norm)
-    b_n = b_arr / b_pow
-    b_n_norm = _scaled_norm(b_n)
+    if max_iter <= 0:
+        return _pack(x, [1.0], ([1.0] if x_true is not None else []), "max_iter")
+
+    b_max = float(np.max(np.abs(b_arr)))
+    e_b = _frexp_exp(b_max)
+    b_n = _ldexp_safe(b_arr, -e_b)
+    b_n_norm = float(np.sqrt(np.dot(b_n, b_n)))
 
     a_max = float(np.max(np.abs(A_arr))) if A_arr.size else 0.0
-    if a_max == 0.0 or not np.isfinite(a_max):
+    if a_max == 0.0:
         return _pack(x, [1.0], ([1.0] if x_true is not None else []), "breakdown")
-    a_pow = _pow2_scale(a_max)
-    A_n = A_arr / a_pow
+    e_A = _frexp_exp(a_max)
+    A_n = _ldexp_safe(A_arr, -e_A)
 
     if M_inv is not None:
         M_arr = np.asarray(M_inv, dtype=float)
+        if not np.all(np.isfinite(M_arr)):
+            return _pack(x, [math.nan], ([math.nan] if x_true is not None else []), "nonfinite")
         m_max = float(np.max(np.abs(M_arr))) if M_arr.size else 0.0
-        if m_max == 0.0 or not np.isfinite(m_max):
+        if m_max == 0.0:
             return _pack(x, [1.0], ([1.0] if x_true is not None else []), "breakdown")
-        M_inv_n: np.ndarray | None = M_arr / _pow2_scale(m_max)
+        e_M = _frexp_exp(m_max)
+        M_inv_n: np.ndarray | None = _ldexp_safe(M_arr, -e_M)
     else:
         M_inv_n = None
 
@@ -123,27 +219,32 @@ def conjugate_gradient(
 
     if x_true is not None:
         x_true_arr = np.asarray(x_true, dtype=float)
-        xt_scale = _scaled_norm(x_true_arr)
-        if xt_scale > 0.0:
-            xt_pow = _pow2_scale(xt_scale)
-            xt_u = x_true_arr / xt_pow
+        xt_max = float(np.max(np.abs(x_true_arr))) if x_true_arr.size else 0.0
+        if xt_max > 0.0 and np.all(np.isfinite(x_true_arr)):
+            e_xt = _frexp_exp(xt_max)
+            xt_u = _ldexp_safe(x_true_arr, -e_xt)
             e0_sq = float(xt_u @ (A_n @ xt_u))
             e0_a = float(np.sqrt(e0_sq)) if e0_sq > 0.0 else 0.0
             a_errs = [1.0 if e0_a > 0.0 else 0.0]
         else:
-            xt_pow = 1.0
+            e_xt = 0
             e0_a = 0.0
             a_errs = [0.0]
     else:
         x_true_arr = None
-        xt_pow = 1.0
+        e_xt = 0
         e0_a = 1.0
         a_errs = []
 
     if rz <= 0.0 or not np.isfinite(rz):
         return _pack(x, rel_res, a_errs, "breakdown")
 
+    delta_exp = e_b - e_A
+    best_x = np.zeros(n, dtype=float)
+    best_true_rel = 1.0
+    prev_refresh_rel = math.inf
     status = "max_iter"
+
     for _ in range(max_iter):
         Ap = A_n @ p
         pAp = float(np.dot(p, Ap))
@@ -151,40 +252,98 @@ def conjugate_gradient(
             status = "breakdown"
             break
         alpha = rz / pAp
-        x_n = x_n + alpha * p
+        x_n_new = x_n + alpha * p
+        if np.array_equal(x_n_new, x_n):
+            x_cand = _ldexp_safe(x_n, delta_exp)
+            if not np.all(np.isfinite(x_cand)):
+                rel_res[-1] = math.inf
+                return _pack(x_cand, rel_res, a_errs, "overflow")
+            true_rel = _true_rel_residual(A_n, e_A, x_cand, b_n, e_b, b_n_norm, tol=tol)
+            if true_rel < best_true_rel:
+                best_x = x_cand.copy()
+                best_true_rel = true_rel
+            rel_res[-1] = best_true_rel
+            status = "converged" if best_true_rel <= tol else "stagnated"
+            return _pack(best_x, rel_res, a_errs, status)
+
+        x_n = x_n_new
         r = r - alpha * Ap
         r_rel = _scaled_norm(r) / b_n_norm
         rel_res.append(r_rel)
+
         if x_true_arr is not None:
             if e0_a > 0.0:
-                x_cur = (b_pow / a_pow) * x_n
-                e_u = (x_cur - x_true_arr) / xt_pow
+                x_cur = _ldexp_safe(x_n, delta_exp)
+                e_u = _ldexp_safe(x_cur - x_true_arr, -e_xt)
                 a_errs.append(max(float(np.sqrt(max(float(e_u @ (A_n @ e_u)), 0.0))) / e0_a, 1e-16))
             else:
                 a_errs.append(0.0)
+
         if r_rel <= tol:
-            status = "converged"
-            break
+            x_cand = _ldexp_safe(x_n, delta_exp)
+            if not np.all(np.isfinite(x_cand)):
+                rel_res[-1] = math.inf
+                return _pack(x_cand, rel_res, a_errs, "overflow")
+            true_rel = _true_rel_residual(A_n, e_A, x_cand, b_n, e_b, b_n_norm, tol=tol)
+            if true_rel < best_true_rel:
+                best_x = x_cand.copy()
+                best_true_rel = true_rel
+            if true_rel <= tol:
+                rel_res[-1] = true_rel
+                return _pack(x_cand, rel_res, a_errs, "converged")
+            # Recursive residual hit tol while true residual still exceeds tol:
+            # refresh residual once (or while making >=2x progress); otherwise stagnated.
+            if true_rel < 0.5 * prev_refresh_rel:
+                prev_refresh_rel = true_rel
+                r = b_n - A_n @ x_n
+                z = r if M_inv_n is None else (M_inv_n @ r)
+                rz_new = float(np.dot(r, z))
+                if rz_new <= 0.0 or not np.isfinite(rz_new):
+                    rel_res[-1] = best_true_rel
+                    return _pack(best_x, rel_res, a_errs, "stagnated")
+                p = z.copy()
+                rz = rz_new
+                continue
+            rel_res[-1] = best_true_rel
+            return _pack(best_x, rel_res, a_errs, "stagnated")
+
         z = r if M_inv_n is None else (M_inv_n @ r)
         rz_new = float(np.dot(r, z))
         if rz_new <= 0.0 or not np.isfinite(rz_new):
+            if rz_new == 0.0 and M_inv_n is None:
+                x_cand = _ldexp_safe(x_n, delta_exp)
+                if not np.all(np.isfinite(x_cand)):
+                    rel_res[-1] = math.inf
+                    return _pack(x_cand, rel_res, a_errs, "overflow")
+                true_rel = _true_rel_residual(A_n, e_A, x_cand, b_n, e_b, b_n_norm, tol=tol)
+                if true_rel < best_true_rel:
+                    best_x = x_cand.copy()
+                    best_true_rel = true_rel
+                rel_res[-1] = best_true_rel
+                status = "converged" if best_true_rel <= tol else "stagnated"
+                return _pack(best_x, rel_res, a_errs, status)
             status = "breakdown"
             break
         beta = rz_new / rz
         p = z + beta * p
         rz = rz_new
 
-    # Rescale back to original units and verify true relative residual with a scaled norm
-    x = (b_pow / a_pow) * x_n
-    res_orig = b_arr - A_arr @ x
-    if np.all(np.isfinite(res_orig)):
-        true_rel = _scaled_norm(res_orig) / b_norm
-    else:
-        true_rel = _scaled_norm(b_n - A_n @ x_n) / b_n_norm
-    rel_res[-1] = true_rel
-    if status == "converged" and true_rel > max(tol * 10.0, 1e-12):
-        status = "max_iter"
-    return _pack(x, rel_res, a_errs, status)
+    if status == "breakdown":
+        return _pack(x if len(rel_res) == 1 else best_x, rel_res, a_errs, "breakdown")
+
+    # Iteration budget exhausted: rescale once via integer exponent shift and verify true residual
+    x_final = _ldexp_safe(x_n, delta_exp)
+    if not np.all(np.isfinite(x_final)):
+        rel_res[-1] = math.inf
+        return _pack(x_final, rel_res, a_errs, "overflow")
+    true_rel = _true_rel_residual(A_n, e_A, x_final, b_n, e_b, b_n_norm, tol=tol)
+    if true_rel <= best_true_rel:
+        best_x = x_final
+        best_true_rel = true_rel
+    rel_res[-1] = best_true_rel
+    if best_true_rel <= tol:
+        status = "converged"
+    return _pack(best_x, rel_res, a_errs, status)
 
 
 def gmres_arnoldi(
@@ -195,8 +354,9 @@ def gmres_arnoldi(
     return_status: bool = False,
 ) -> tuple[np.ndarray, list[float]] | tuple[np.ndarray, list[float], str]:
     """Full GMRES via Modified Gram-Schmidt Arnoldi factorization A Q_k = Q_{k+1} H_{k+1,k}
-    using scaled norms, exact power-of-two operator scaling, true-residual verification,
-    and distinct exit status ('converged', 'breakdown', or 'max_iter' when return_status=True).
+    using integer-exponent power-of-two scaling, true-residual verification on the final finite
+    iterate, and explicit exit status ('converged', 'stagnated', 'overflow', 'breakdown',
+    'nonfinite', or 'max_iter' when return_status=True).
     """
     A_arr = np.asarray(A, dtype=float)
     b_arr = np.asarray(b, dtype=float)
@@ -208,24 +368,35 @@ def gmres_arnoldi(
     ) -> tuple[np.ndarray, list[float]] | tuple[np.ndarray, list[float], str]:
         return (x_out, res_hist, status) if return_status else (x_out, res_hist)
 
+    if not (np.all(np.isfinite(A_arr)) and np.all(np.isfinite(b_arr))):
+        return _pack(x, [math.nan], "nonfinite")
+
     if np.all(b_arr == 0.0):
         return _pack(x, [0.0], "converged")
 
-    b_norm = _scaled_norm(b_arr)
-    b_pow = _pow2_scale(b_norm)
-    b_n = b_arr / b_norm
-    a_max = float(np.max(np.abs(A_arr))) if A_arr.size else 0.0
-    if a_max == 0.0 or not np.isfinite(a_max):
-        return _pack(x, [1.0], "breakdown")
-    a_pow = _pow2_scale(a_max)
-    A_n = A_arr / a_pow
+    if max_iter <= 0:
+        return _pack(x, [1.0], "max_iter")
 
+    b_max = float(np.max(np.abs(b_arr)))
+    e_b = _frexp_exp(b_max)
+    b_n = _ldexp_safe(b_arr, -e_b)
+    b_n_norm = float(np.sqrt(np.dot(b_n, b_n)))
+
+    a_max = float(np.max(np.abs(A_arr))) if A_arr.size else 0.0
+    if a_max == 0.0:
+        return _pack(x, [1.0], "breakdown")
+    e_A = _frexp_exp(a_max)
+    A_n = _ldexp_safe(A_arr, -e_A)
+
+    delta_exp = e_b - e_A
     m_cap = min(max_iter, n)
     Q = np.zeros((n, m_cap + 1), dtype=float)
     H = np.zeros((m_cap + 1, m_cap), dtype=float)
-    Q[:, 0] = b_n
+    Q[:, 0] = b_n / b_n_norm
     rel_res = [1.0]
     status = "max_iter"
+    best_x = np.zeros(n, dtype=float)
+    best_r = 1.0
 
     for k in range(m_cap):
         v = A_n @ Q[:, k]
@@ -240,27 +411,37 @@ def gmres_arnoldi(
             Q[:, k + 1] = v / h_next
 
         e1 = np.zeros(k + 2, dtype=float)
-        e1[0] = b_norm / b_pow
+        e1[0] = b_n_norm
         if breakdown:
             H_sub = H[: k + 1, : k + 1]
             y_n, *_ = np.linalg.lstsq(H_sub, e1[: k + 1], rcond=None)
         else:
             y_n, *_ = np.linalg.lstsq(H[: k + 2, : k + 1], e1, rcond=None)
         x_n = Q[:, : k + 1] @ y_n
-        x = (b_pow / a_pow) * x_n
-        res_orig = b_arr - A_arr @ x
-        if np.all(np.isfinite(res_orig)):
-            r_norm = _scaled_norm(res_orig) / b_norm
-        else:
-            r_norm = _scaled_norm(b_n - A_n @ x_n)
+        x_cand = _ldexp_safe(x_n, delta_exp)
+        if not np.all(np.isfinite(x_cand)):
+            rel_res.append(math.inf)
+            return _pack(x_cand, rel_res, "overflow")
+        r_norm = _true_rel_residual(A_n, e_A, x_cand, b_n, e_b, b_n_norm, tol=tol)
         rel_res.append(r_norm)
+        if r_norm <= best_r:
+            best_x = x_cand
+            best_r = r_norm
         if r_norm <= tol:
-            status = "converged"
-            break
+            return _pack(x_cand, rel_res, "converged")
         if breakdown:
-            status = "breakdown"
-            break
-    return _pack(x, rel_res, status)
+            if v_raw_norm == 0.0:
+                return _pack(best_x, rel_res, "breakdown")
+            # Happy Krylov breakdown on full-rank H_sub whose binary64 residual still exceeds tol
+            svals = np.linalg.svd(H[: k + 1, : k + 1], compute_uv=False)
+            if svals.size == 0 or svals[-1] <= 1e-14 * max(svals[0], 1.0):
+                return _pack(best_x, rel_res, "breakdown")
+            rel_res[-1] = best_r
+            return _pack(best_x, rel_res, "stagnated")
+    if m_cap == n and max_iter > n:
+        status = "stagnated"
+    rel_res[-1] = best_r
+    return _pack(best_x, rel_res, status)
 
 
 def cg_preconditioning_and_gmres_study(n: int = 80, seed: int = 17) -> dict[str, object]:
@@ -320,8 +501,9 @@ def lanczos_tridiag(
     return_status: bool = False,
 ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, str]:
     """Run up to m steps of symmetric Lanczos tridiagonalization starting from vector v0
-    using scaled Euclidean norms, operator normalization, and scale-invariant breakdown
-    detection ('completed', 'invariant_subspace', or 'zero_start' when return_status=True).
+    using integer-exponent scaling, finite-input validation, explicit step-budget handling,
+    and scale-invariant breakdown detection ('completed', 'invariant_subspace', 'empty_run',
+    'zero_start', 'nonfinite', or 'overflow' when return_status=True).
     """
     A_arr = np.asarray(mat, dtype=float)
     v0_arr = np.asarray(v0, dtype=float)
@@ -331,16 +513,27 @@ def lanczos_tridiag(
     ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, str]:
         return (al, be, status) if return_status else (al, be)
 
-    if m <= 0 or np.all(v0_arr == 0.0):
+    if not (np.all(np.isfinite(A_arr)) and np.all(np.isfinite(v0_arr))):
+        return _pack(np.zeros(0, dtype=float), np.zeros(0, dtype=float), "nonfinite")
+
+    if m < 0:
+        raise ValueError("Lanczos step count m must be nonnegative.")
+    if m == 0:
+        return _pack(np.zeros(0, dtype=float), np.zeros(0, dtype=float), "empty_run")
+
+    if np.all(v0_arr == 0.0):
         return _pack(np.zeros(0, dtype=float), np.zeros(0, dtype=float), "zero_start")
 
-    v0_norm = _scaled_norm(v0_arr)
-    q = v0_arr / v0_norm
+    v0_max = float(np.max(np.abs(v0_arr)))
+    e_v = _frexp_exp(v0_max)
+    v0_u = _ldexp_safe(v0_arr, -e_v)
+    q = v0_u / float(np.sqrt(np.dot(v0_u, v0_u)))
+
     a_max = float(np.max(np.abs(A_arr))) if A_arr.size else 0.0
-    if a_max == 0.0 or not np.isfinite(a_max):
+    if a_max == 0.0:
         return _pack(np.zeros(1, dtype=float), np.zeros(0, dtype=float), "invariant_subspace")
-    a_pow = _pow2_scale(a_max)
-    A_n = A_arr / a_pow
+    e_A = _frexp_exp(a_max)
+    A_n = _ldexp_safe(A_arr, -e_A)
 
     alphas = np.zeros(m, dtype=float)
     betas = np.zeros(m - 1, dtype=float)
@@ -356,11 +549,17 @@ def lanczos_tridiag(
             b_val = _scaled_norm(w)
             scale = max(w_raw_norm, abs(alphas[j]), betas[j - 1] if j > 0 else 0.0)
             if b_val == 0.0 or (scale > 0.0 and b_val <= 1e-14 * scale):
-                return _pack(a_pow * alphas[: j + 1], a_pow * betas[:j], "invariant_subspace")
+                al_out = _ldexp_safe(alphas[: j + 1], e_A)
+                be_out = _ldexp_safe(betas[:j], e_A)
+                st = "invariant_subspace" if (np.all(np.isfinite(al_out)) and np.all(np.isfinite(be_out))) else "overflow"
+                return _pack(al_out, be_out, st)
             betas[j] = b_val
             q_prev = q
             q = w / b_val
-    return _pack(a_pow * alphas, a_pow * betas, "completed")
+    al_out = _ldexp_safe(alphas, e_A)
+    be_out = _ldexp_safe(betas, e_A)
+    st = "completed" if (np.all(np.isfinite(al_out)) and np.all(np.isfinite(be_out))) else "overflow"
+    return _pack(al_out, be_out, st)
 
 
 def stochastic_lanczos_quadrature_study(

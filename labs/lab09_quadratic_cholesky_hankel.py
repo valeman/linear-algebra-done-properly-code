@@ -10,9 +10,33 @@ import scipy.linalg as sla
 import sympy as sp
 
 
+def _exact_symbolic_inertia_from_diag(D: sp.Matrix) -> tuple[int, int, int]:
+    """Read exact Sylvester inertia (n_+, n_-, n_0) from an exact rational diagonal matrix."""
+    diag_entries = [sp.Rational(D[i, i]) for i in range(D.rows)]
+    n_pos = sum(1 for v in diag_entries if v > 0)
+    n_neg = sum(1 for v in diag_entries if v < 0)
+    n_zero = sum(1 for v in diag_entries if v == 0)
+    return (n_pos, n_neg, n_zero)
+
+
+def _exact_sturm_inertia(M: sp.Matrix) -> tuple[int, int, int]:
+    """Certify exact Sylvester inertia of a rational symmetric matrix via Sturm root counting over Q."""
+    lam = sp.Symbol("lambda")
+    poly = sp.Poly(M.charpoly(lam).as_expr(), lam, domain="QQ")
+    n_zero = 0
+    while poly.eval(0) == 0:
+        n_zero += 1
+        poly = sp.Poly(sp.exquo(poly.as_expr(), lam), lam, domain="QQ")
+    n_pos = int(poly.count_roots(0, None))
+    n_neg = int(poly.count_roots(None, 0))
+    return (n_pos, n_neg, n_zero)
+
+
 def verify_sylvester_inertia_and_jacobi_symbolic() -> dict[str, object]:
     """Symbolically verify congruence invariance of Sylvester inertia (n_+, n_-, n_0)
-    and Jacobi's leading-principal-minor sign formula on an exact integer symmetric matrix.
+    and Jacobi's leading-principal-minor sign formula on an exact integer symmetric matrix
+    using purely exact SymPy algebra (exact LDL^T, exact congruence transport, and exact
+    Sturm root counting over Q — zero floating-point thresholds).
     """
     # Exact indefinite symmetric matrix with nonzero leading minors:
     # Delta_1 = 2 (>0), Delta_2 = 2*1 - 2^2 = -2 (<0), Delta_3 = -10 (<0)
@@ -22,27 +46,45 @@ def verify_sylvester_inertia_and_jacobi_symbolic() -> dict[str, object]:
     d2 = int(A[:2, :2].det())
     d3 = int(A.det())
 
-    A_np = np.array([[2.0, 2.0, 0.0], [2.0, 1.0, 2.0], [0.0, 2.0, 1.0]])
-    # Exact congruence via unimodular integer C
-    C = sp.Matrix([[1, 1, 0], [0, 1, -1], [1, 0, 2]])
-    assert int(C.det()) != 0
-    B = C.T * A * C
-
-    eigs_A = np.linalg.eigvalsh(A_np)
-    eigs_B = np.linalg.eigvalsh(np.array(B.tolist(), dtype=float))
-    inertia_A = (int(np.sum(eigs_A > 1e-12)), int(np.sum(eigs_A < -1e-12)), int(np.sum(np.abs(eigs_A) <= 1e-12)))
-    inertia_B = (int(np.sum(eigs_B > 1e-12)), int(np.sum(eigs_B < -1e-12)), int(np.sum(np.abs(eigs_B) <= 1e-12)))
-
-    # Verify exact LDL^T = A with D = diag(d1, d2/d1, d3/d2) = diag(2, -1, 5)
+    # Exact LDL^T = A with D = diag(d1, d2/d1, d3/d2) = diag(2, -1, 5)
     L_exact = sp.Matrix([[1, 0, 0], [1, 1, 0], [0, -2, 1]])
     D_exact = sp.diag(sp.Rational(d1), sp.Rational(d2, d1), sp.Rational(d3, d2))
     ldlt_ok = (L_exact * D_exact * L_exact.T - A) == sp.zeros(3)
 
+    # Exact congruence via unimodular integer C (det C = 1 != 0)
+    C = sp.Matrix([[1, 1, 0], [0, 1, -1], [1, 0, 2]])
+    assert int(C.det()) != 0
+    B = C.T * A * C
+
+    # 1) Exact congruence transport: M_B = C^T L_exact is invertible and satisfies M_B D_exact M_B^T = B
+    M_B = C.T * L_exact
+    congruence_transport_ok = (int(M_B.det()) != 0) and ((M_B * D_exact * M_B.T - B) == sp.zeros(3))
+
+    # 2) Independent exact rational LDL^T of B (leading minors [3, -15, -10] are all nonzero)
+    b1 = int(B[:1, :1].det())
+    b2 = int(B[:2, :2].det())
+    b3 = int(B.det())
+    L_B, U_B, swaps_B = B.LUdecomposition()
+    assert not swaps_B
+    D_B = sp.diag(*[sp.Rational(U_B[i, i]) for i in range(3)])
+    B_ldlt_ok = (L_B * D_B * L_B.T - B) == sp.zeros(3)
+
+    # 3) Exact symbolic inertias from rational LDL^T factors, cross-checked by exact Sturm counts
+    inertia_A = _exact_symbolic_inertia_from_diag(D_exact)
+    inertia_B = _exact_symbolic_inertia_from_diag(D_B)
+    sturm_A = _exact_sturm_inertia(A)
+    sturm_B = _exact_sturm_inertia(B)
+    sturm_inertia_match = (inertia_A == sturm_A) and (inertia_B == sturm_B)
+
     return {
         "A_entries": A.tolist(),
         "leading_minors": [d1, d2, d3],
+        "B_leading_minors": [b1, b2, b3],
         "jacobi_pivots": [float(d1), float(d2 / d1), float(d3 / d2)],
         "ldlt_ok": bool(ldlt_ok),
+        "B_ldlt_ok": bool(B_ldlt_ok),
+        "congruence_transport_ok": bool(congruence_transport_ok),
+        "sturm_inertia_match": bool(sturm_inertia_match),
         "inertia_A": inertia_A,
         "inertia_B": inertia_B,
         "inertia_preserved": inertia_A == inertia_B,
@@ -63,28 +105,40 @@ def cholesky_factorization(A: np.ndarray) -> np.ndarray:
     return L
 
 
+def stable_softplus(x: np.ndarray | float) -> np.ndarray | float:
+    """Overflow-safe softplus log(1 + exp(x)) = logaddexp(0, x) for all finite binary64 inputs."""
+    return np.logaddexp(0.0, x)
+
+
 def cholesky_variational_and_mahalanobis_study(d: int = 16, seed: int = 42) -> dict[str, object]:
-    """Benchmark Cholesky factorization speed/accuracy vs. LU, unconstrained Cholesky
-    parameterization of variational posteriors (Sigma = L L^T, L_ii = softplus(theta_ii)),
-    and Mahalanobis whitening on an anisotropic Gaussian distribution.
+    """Benchmark Cholesky factorization, unconstrained Cholesky parameterization of variational
+    posteriors (Sigma = L L^T, L_ii = softplus(theta_ii) + eps), and Mahalanobis whitening.
+
+    In exact arithmetic, L_ii > 0 guarantees Sigma = L L^T > 0 identically. In binary64 floating
+    point, explicitly forming L L^T can still lose numerical positive definiteness when extreme
+    off-diagonals dwarf the diagonal (e.g., L = [[1, 0], [2^27, 1]]), so variational solvers
+    retain the factor L directly for triangular solves and log-determinants and use
+    np.logaddexp(0.0, x) for overflow-safe softplus.
     """
     rng = np.random.default_rng(seed)
-    # 1) Construct SPD matrix A via unconstrained Cholesky parameters theta
+    # 1) Construct SPD matrix via unconstrained Cholesky parameters theta
     raw = rng.standard_normal((d, d)) * 0.25
     L_param = np.tril(raw, k=-1)
-    # Softplus guarantees strictly positive diagonal -> strictly SPD Sigma = L L^T
+    # Overflow-safe softplus ensures strictly positive diagonal (exact-arithmetic SPD guarantee)
     diag_raw = rng.standard_normal(d)
-    diag_pos = np.log1p(np.exp(diag_raw)) + 1e-3
+    diag_pos = stable_softplus(diag_raw) + 1e-3
     np.fill_diagonal(L_param, diag_pos)
     Sigma = L_param @ L_param.T
 
+    # In production variational inference, retain L_param directly for solves & log-det;
+    # here we also verify recovery of L_param from well-conditioned Sigma.
     L_rec = cholesky_factorization(Sigma)
     recon_err = float(np.linalg.norm(Sigma - L_rec @ L_rec.T, 2) / np.linalg.norm(Sigma, 2))
     param_err = float(np.linalg.norm(L_rec - L_param, 2) / np.linalg.norm(L_param, 2))
     min_eig = float(np.min(np.linalg.eigvalsh(Sigma)))
 
     # Log-determinant via 2 * sum(log diag(L)) vs slogdet
-    logdet_chol = 2.0 * float(np.sum(np.log(np.diag(L_rec))))
+    logdet_chol = 2.0 * float(np.sum(np.log(np.diag(L_param))))
     _, logdet_ref = np.linalg.slogdet(Sigma)
     logdet_err = abs(logdet_chol - float(logdet_ref))
 

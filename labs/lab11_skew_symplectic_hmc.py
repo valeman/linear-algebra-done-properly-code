@@ -64,6 +64,19 @@ def cayley_orthogonal_layer_and_rnn_study(d: int = 32, depth: int = 100, seed: i
     cond_IpS_formula = float(np.sqrt((1.0 + sv_S[0] ** 2) / (1.0 + sv_S[-1] ** 2)))
     cond_IpS_numeric = float(np.linalg.cond(I_d + S))
 
+    # Extreme t = 1e12 conditioning checks contrasting nonsingular 2D planar skew vs 3D null-augmented:
+    # Planar: sigma_max = sigma_min = t => cond_2(I_2 + S_planar) = 1.
+    # Null-augmented: sigma_max = t, sigma_min = 0 => cond_2(I_3 + S_null_aug) = sqrt(1 + t^2).
+    t_ext = 1e12
+    S_planar = np.array([[0.0, -t_ext], [t_ext, 0.0]])
+    S_null_aug = np.array([[0.0, -t_ext, 0.0], [t_ext, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    sv_planar = np.linalg.svd(S_planar, compute_uv=False)
+    sv_null_aug = np.linalg.svd(S_null_aug, compute_uv=False)
+    cond_planar_formula = float(np.sqrt((1.0 + sv_planar[0] ** 2) / (1.0 + sv_planar[-1] ** 2)))
+    cond_planar_numeric = float(np.linalg.cond(np.eye(2) + S_planar))
+    cond_null_aug_formula = float(np.sqrt((1.0 + sv_null_aug[0] ** 2) / (1.0 + sv_null_aug[-1] ** 2)))
+    cond_null_aug_numeric = float(np.linalg.cond(np.eye(3) + S_null_aug))
+
     # Propagate unit gradient vector backwards through 100 linear recurrent steps
     # (nonlinear recurrent Jacobians also include diagonal activation derivatives).
     # Compare Cayley orthogonal linear recurrence vs non-normal recurrence with rho = 0.96.
@@ -89,6 +102,10 @@ def cayley_orthogonal_layer_and_rnn_study(d: int = 32, depth: int = 100, seed: i
         "orth_err_exp": orth_err_exp,
         "cond_IpS_formula": cond_IpS_formula,
         "cond_IpS_numeric": cond_IpS_numeric,
+        "cond_planar_t1e12_formula": cond_planar_formula,
+        "cond_planar_t1e12_numeric": cond_planar_numeric,
+        "cond_null_aug_t1e12_formula": cond_null_aug_formula,
+        "cond_null_aug_t1e12_numeric": cond_null_aug_numeric,
         "norms_cay": norms_cay,
         "norms_nonnorm": norms_nn,
         "cay_final_err": abs(norms_cay[-1] - 1.0),

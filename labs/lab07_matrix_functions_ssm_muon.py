@@ -143,15 +143,60 @@ def ssm_discretization_benchmark(
     return rows
 
 
-def newton_schulz_polar_and_inv_sqrt(n: int = 16, n_iter: int = 15, seed: int = 33) -> dict[str, object]:
-    """Verify SVD-free matrix-multiply-only Newton-Schulz iterations for Muon polar & Shampoo A^{-1/2}.
+def newton_schulz_polar_kernel(
+    G: np.ndarray, n_iter: int = 15, record_iterates: bool = False
+) -> np.ndarray | tuple[np.ndarray, list[np.ndarray]]:
+    """Strictly SVD-free, matrix-multiply-only Newton-Schulz polar iteration (Muon core).
 
-    1. Polar orthogonalization (Muon optimizer core): X_{k+1} = 0.5 X_k (3 I - X_k^T X_k)
-       initialized strictly SVD-free via X_0 = G / ||G||_F (so ||X_0||_2 <= 1 < sqrt(3)),
-       converges quadratically to the nearest orthogonal matrix U V^T.
-    2. Coupled Newton-Schulz for symmetric PD inverse square root (Shampoo optimizer core):
-       Y_0 = A / ||A||_F, Z_0 = I, T_k = 0.5 (3 I - Z_k Y_k), Y_{k+1} = Y_k T_k, Z_{k+1} = T_k Z_k
-       converges quadratically to Z_k / sqrt(||A||_F) -> A^{-1/2} (zero SVD/eigh calls).
+    Initializes via O(mn) Frobenius scaling X_0 = G / ||G||_F (guaranteeing ||X_0||_2 <= 1 < sqrt(3))
+    and applies X_{k+1} = 0.5 X_k (3 I - X_k^T X_k) with zero SVD or eigendecomposition calls.
+    """
+    X = G / float(np.linalg.norm(G, "fro"))
+    I_n = np.eye(G.shape[1], dtype=X.dtype)
+    history: list[np.ndarray] = [X.copy()] if record_iterates else []
+    for _ in range(n_iter):
+        X = 0.5 * X @ (3.0 * I_n - X.T @ X)
+        if record_iterates:
+            history.append(X.copy())
+    return (X, history) if record_iterates else X
+
+
+def coupled_newton_schulz_inv_sqrt_kernel(
+    A: np.ndarray, n_iter: int = 15, record_iterates: bool = False
+) -> np.ndarray | tuple[np.ndarray, list[np.ndarray]]:
+    """Strictly SVD-free coupled Newton-Schulz iteration for SPD A^{-1/2} (Shampoo core).
+
+    Uses O(n^2) Frobenius scaling s = ||A||_F (guaranteeing spectrum of A / s in (0, 1] < 3),
+    Y_0 = A / s, Z_0 = I, T_k = 0.5 (3 I - Z_k Y_k), Y_{k+1} = Y_k T_k, Z_{k+1} = T_k Z_k,
+    returning Z_k / sqrt(s) -> A^{-1/2} with zero SVD or eigendecomposition calls.
+    """
+    n = A.shape[0]
+    I_n = np.eye(n, dtype=float)
+    scale = float(np.linalg.norm(A, "fro"))
+    sqrt_scale = float(np.sqrt(scale))
+    Y = A / scale
+    Z = I_n.copy()
+    history: list[np.ndarray] = [Z / sqrt_scale] if record_iterates else []
+    for _ in range(n_iter):
+        T = 0.5 * (3.0 * I_n - Z @ Y)
+        Y = Y @ T
+        Z = T @ Z
+        if record_iterates:
+            history.append(Z / sqrt_scale)
+    Z_out = Z / sqrt_scale
+    return (Z_out, history) if record_iterates else Z_out
+
+
+def newton_schulz_polar_and_inv_sqrt(
+    n: int = 16, n_iter: int = 15, seed: int = 33, compute_diagnostics: bool = True
+) -> dict[str, object]:
+    """Verify SVD-free matrix-multiply-only Newton-Schulz kernels for Muon polar & Shampoo A^{-1/2}.
+
+    Frobenius scaling and all Newton-Schulz updates execute strictly inside
+    `newton_schulz_polar_kernel` and `coupled_newton_schulz_inv_sqrt_kernel` with zero SVD calls.
+    When `compute_diagnostics=True`, post-hoc spectral-norm (ord=2) error trajectories are
+    evaluated separately on the recorded iterates for plotting and verification; setting
+    `compute_diagnostics=False` runs the entire routine with zero SVD calls.
     """
     rng = np.random.default_rng(seed)
     U_g, _ = np.linalg.qr(rng.standard_normal((n, n)))
@@ -160,47 +205,53 @@ def newton_schulz_polar_and_inv_sqrt(n: int = 16, n_iter: int = 15, seed: int = 
     G = (U_g * sig_g) @ V_g.T
     U_polar_exact = U_g @ V_g.T
 
-    # Strictly SVD-free O(n^2) Frobenius scaling: ||X_0||_2 <= ||X_0||_F = 1 < sqrt(3)
-    # Record k = 0 (initial state), then append after each update (k = 1, ..., n_iter).
-    X = G / np.linalg.norm(G, "fro")
-    I_n = np.eye(n)
-    polar_orth_errs: list[float] = [float(np.linalg.norm(X.T @ X - I_n, 2))]
-    polar_exact_errs: list[float] = [float(np.linalg.norm(X - U_polar_exact, 2))]
-    for _ in range(n_iter):
-        X = 0.5 * X @ (3.0 * I_n - X.T @ X)
-        polar_orth_errs.append(float(np.linalg.norm(X.T @ X - I_n, 2)))
-        polar_exact_errs.append(float(np.linalg.norm(X - U_polar_exact, 2)))
+    # 1. Strictly SVD-free Muon polar orthogonalization kernel
+    polar_hist: list[np.ndarray] = []
+    if compute_diagnostics:
+        X_polar, polar_hist = newton_schulz_polar_kernel(G, n_iter=n_iter, record_iterates=True)
+    else:
+        X_polar = newton_schulz_polar_kernel(G, n_iter=n_iter, record_iterates=False)
 
-    # Coupled Newton-Schulz for SPD matrix inverse square root A^{-1/2} (strictly SVD-free)
+    # 2. Strictly SVD-free coupled Newton-Schulz SPD inverse square root kernel
     Q, _ = np.linalg.qr(rng.standard_normal((n, n)))
     eigs = np.geomspace(1.0, 0.15, n)
     A = (Q * eigs) @ Q.T
     A_inv_sqrt_exact = (Q * (1.0 / np.sqrt(eigs))) @ Q.T
 
-    # O(n^2) Frobenius scaling guarantees spectrum of A / scale lies strictly in (0, 1] < 2
-    scale = float(np.linalg.norm(A, "fro"))
-    Y = A / scale
-    Z = I_n.copy()
-    inv_sqrt_errs: list[float] = [
-        float(np.linalg.norm(Z / np.sqrt(scale) - A_inv_sqrt_exact, 2) / np.linalg.norm(A_inv_sqrt_exact, 2))
-    ]
-    for _ in range(n_iter):
-        T = 0.5 * (3.0 * I_n - Z @ Y)
-        Y = Y @ T
-        Z = T @ Z
-        Z_unscaled = Z / np.sqrt(scale)
-        inv_sqrt_errs.append(
-            float(np.linalg.norm(Z_unscaled - A_inv_sqrt_exact, 2) / np.linalg.norm(A_inv_sqrt_exact, 2))
+    inv_sqrt_hist: list[np.ndarray] = []
+    if compute_diagnostics:
+        A_inv_sqrt, inv_sqrt_hist = coupled_newton_schulz_inv_sqrt_kernel(
+            A, n_iter=n_iter, record_iterates=True
         )
+    else:
+        A_inv_sqrt = coupled_newton_schulz_inv_sqrt_kernel(A, n_iter=n_iter, record_iterates=False)
 
-    return {
-        "polar_orth_errs": polar_orth_errs,
-        "polar_exact_errs": polar_exact_errs,
-        "inv_sqrt_errs": inv_sqrt_errs,
-        "final_polar_orth_err": polar_orth_errs[-1],
-        "final_polar_exact_err": polar_exact_errs[-1],
-        "final_inv_sqrt_err": inv_sqrt_errs[-1],
+    result: dict[str, object] = {
+        "X_polar": X_polar,
+        "A_inv_sqrt": A_inv_sqrt,
+        "n_iter": n_iter,
     }
+    if not compute_diagnostics:
+        return result
+
+    # Post-hoc spectral-norm diagnostics (separated cleanly from the SVD-free kernels)
+    I_n = np.eye(n)
+    polar_orth_errs = [float(np.linalg.norm(Xk.T @ Xk - I_n, 2)) for Xk in polar_hist]
+    polar_exact_errs = [float(np.linalg.norm(Xk - U_polar_exact, 2)) for Xk in polar_hist]
+    ref_norm = float(np.linalg.norm(A_inv_sqrt_exact, 2))
+    inv_sqrt_errs = [float(np.linalg.norm(Zk - A_inv_sqrt_exact, 2) / ref_norm) for Zk in inv_sqrt_hist]
+
+    result.update(
+        {
+            "polar_orth_errs": polar_orth_errs,
+            "polar_exact_errs": polar_exact_errs,
+            "inv_sqrt_errs": inv_sqrt_errs,
+            "final_polar_orth_err": polar_orth_errs[-1],
+            "final_polar_exact_err": polar_exact_errs[-1],
+            "final_inv_sqrt_err": inv_sqrt_errs[-1],
+        }
+    )
+    return result
 
 
 def quintic_muon_and_higham_instability_demo(seed: int = 31) -> dict[str, object]:

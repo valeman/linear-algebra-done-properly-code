@@ -71,7 +71,7 @@ def verify_fundamental_subspaces(A: np.ndarray, tol: float | None = None) -> dic
     m, n = A.shape
     U, s, Vh = np.linalg.svd(A, full_matrices=True)
     eps = float(np.finfo(s.dtype).eps)
-    s0 = float(s[0]) if len(s) > 0 else 1.0
+    s0 = float(s[0]) if len(s) > 0 else 0.0
     if tol is None:
         tol = max(m, n) * eps * s0
     r = int(np.sum(s > tol))
@@ -111,12 +111,16 @@ def verify_fundamental_subspaces(A: np.ndarray, tol: float | None = None) -> dic
         (row_basis.shape[1] + null_basis.shape[1] == n)
         and (col_basis.shape[1] + left_null_basis.shape[1] == m)
     )
-    residual_thresh = 100.0 * max(m, n) * eps * max(s0, 1.0)
-    rank_nullity_holds = (
-        dim_identity
-        and (null_residual <= residual_thresh)
-        and (left_null_residual <= residual_thresh)
-    )
+    if s0 == 0.0:
+        rel_null_residual = 0.0 if null_residual == 0.0 else float("inf")
+        rel_left_null_residual = 0.0 if left_null_residual == 0.0 else float("inf")
+        residuals_ok = (null_residual == 0.0) and (left_null_residual == 0.0)
+    else:
+        rel_null_residual = null_residual / s0
+        rel_left_null_residual = left_null_residual / s0
+        rel_thresh = 100.0 * max(m, n) * eps
+        residuals_ok = (rel_null_residual <= rel_thresh) and (rel_left_null_residual <= rel_thresh)
+    rank_nullity_holds = dim_identity and residuals_ok
 
     return {
         "m": m,
@@ -130,6 +134,8 @@ def verify_fundamental_subspaces(A: np.ndarray, tol: float | None = None) -> dic
         "orth_codomain_err": orth_codomain,
         "null_residual": null_residual,
         "left_null_residual": left_null_residual,
+        "rel_null_residual": rel_null_residual,
+        "rel_left_null_residual": rel_left_null_residual,
         "truncated_null_residual": truncated_null_residual,
         "truncated_left_null_residual": truncated_left_null_residual,
     }

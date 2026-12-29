@@ -5,6 +5,7 @@ Companion executable laboratory for Chapter 10 of
 """
 from __future__ import annotations
 
+import math
 import numpy as np
 import scipy.linalg as sla
 import sympy as sp
@@ -32,24 +33,81 @@ def verify_sylvester_kronecker_symbolic() -> dict[str, object]:
     }
 
 
+def _max_component_abs(arr: np.ndarray) -> float:
+    """Overflow-safe max(|Re|, |Im|) across entries of a real or complex array."""
+    if arr.size == 0:
+        return 0.0
+    if np.iscomplexobj(arr):
+        return float(max(np.max(np.abs(arr.real)), np.max(np.abs(arr.imag))))
+    return float(np.max(np.abs(arr)))
+
+
+def _ldexp_array(arr: np.ndarray, exp: int) -> np.ndarray:
+    """Exact binary power-of-two scaling arr * 2**exp without mantissa rounding."""
+    if exp == 0:
+        return arr.copy()
+    with np.errstate(over="ignore"):
+        if np.iscomplexobj(arr):
+            return np.ldexp(arr.real, exp) + 1j * np.ldexp(arr.imag, exp)
+        return np.ldexp(arr, exp)
+
+
 def bartels_stewart_sylvester(A: np.ndarray, B: np.ndarray, C: np.ndarray) -> np.ndarray:
     """Constructive Bartels-Stewart algorithm solving AX + XB = C in O(m^3 + n^3) flops
     via complex Schur decompositions A = U T_A U^H and B = V S_B V^H (both upper-triangular),
     reducing to column-by-column O(mn(m+n)) triangular back-substitution.
+
+    Preserves complex output whenever any of A, B, or C is complex (never discarding small
+    imaginary solutions), returns real float64 whenever all inputs are real, and jointly scales
+    (A, B) and C by exact powers of two (frexp/ldexp) prior to Schur reduction and triangular
+    coefficient sums so uniform extreme scales (e.g., A = B = C = [1e308]) solve without overflow.
+    Remaining teaching-solver limits: extreme scale disparity between A and B can underflow the
+    smaller operator relative to the larger, and true solutions exceeding binary64 range raise
+    OverflowError.
     """
-    T_A, U = sla.schur(A, output="complex")
-    S_B, V = sla.schur(B, output="complex")
-    F = U.conj().T @ C @ V
-    m, n = C.shape
-    Y = np.zeros((m, n), dtype=complex)
+    A_arr = np.asarray(A)
+    B_arr = np.asarray(B)
+    C_arr = np.asarray(C)
+    is_complex = bool(np.iscomplexobj(A_arr) or np.iscomplexobj(B_arr) or np.iscomplexobj(C_arr))
+    dtype = np.complex128 if is_complex else np.float64
+    A_arr = A_arr.astype(dtype, copy=False)
+    B_arr = B_arr.astype(dtype, copy=False)
+    C_arr = C_arr.astype(dtype, copy=False)
+
+    if not (np.all(np.isfinite(A_arr)) and np.all(np.isfinite(B_arr)) and np.all(np.isfinite(C_arr))):
+        raise ValueError("Inputs A, B, and C must contain only finite entries.")
+
+    # Exact power-of-two scaling of (A, B) by 2^{-e_ab} and C by 2^{-e_c}:
+    # A_s X_s + X_s B_s = C_s  ==>  X = 2^{e_c - e_ab} X_s with zero mantissa rounding.
+    max_ab = max(_max_component_abs(A_arr), _max_component_abs(B_arr))
+    max_c = _max_component_abs(C_arr)
+    e_ab = math.frexp(max_ab)[1] if max_ab > 0.0 else 0
+    e_c = math.frexp(max_c)[1] if max_c > 0.0 else 0
+
+    A_s = _ldexp_array(A_arr, -e_ab)
+    B_s = _ldexp_array(B_arr, -e_ab)
+    C_s = _ldexp_array(C_arr, -e_c)
+
+    T_A, U = sla.schur(A_s, output="complex")
+    S_B, V = sla.schur(B_s, output="complex")
+    F = U.conj().T @ C_s @ V
+    m, n = C_s.shape
+    Y = np.zeros((m, n), dtype=np.complex128)
+    I_m = np.eye(m, dtype=np.complex128)
     # Solve T_A Y + Y S_B = F column-by-column (S_B upper-triangular, T_A upper-triangular)
     for j in range(n):
         rhs = F[:, j].copy()
         if j > 0:
             rhs -= Y[:, :j] @ S_B[:j, j]
-        Y[:, j] = sla.solve_triangular(T_A + S_B[j, j] * np.eye(m), rhs, lower=False)
-    X = U @ Y @ V.conj().T
-    return np.real_if_close(X)
+        Y[:, j] = sla.solve_triangular(T_A + S_B[j, j] * I_m, rhs, lower=False)
+    X_s = U @ Y @ V.conj().T
+    if not is_complex:
+        # For real A, B, C with sigma(A) cap sigma(-B) = empty, the unique solution is real.
+        X_s = X_s.real
+    X = _ldexp_array(X_s, e_c - e_ab)
+    if not np.all(np.isfinite(X)):
+        raise OverflowError("Sylvester solution exceeds finite binary64 range.")
+    return X
 
 
 def verify_bartels_stewart_and_lyapunov(n: int = 12, seed: int = 11) -> dict[str, float]:

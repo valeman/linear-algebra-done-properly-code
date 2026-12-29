@@ -42,13 +42,40 @@ def verify_regular_and_singular_pencils_symbolic() -> dict[str, object]:
     }
 
 
+def qz_generalized_eigenvalues(
+    A: np.ndarray, B: np.ndarray, *, require_real_triangular: bool = False
+) -> np.ndarray:
+    """Extract generalized eigenvalues of a regular pencil A - lambda B via QZ.
+
+    When `require_real_triangular=True`, computes real QZ and strictly verifies that S is
+    upper-triangular (no 2x2 real-Schur blocks) before reading diagonal ratios S_ii / T_ii;
+    any 2x2 real-Schur block raises ValueError so complex-conjugate pairs are never misread.
+    Otherwise uses complex QZ (output='complex'), where S and T are always strictly upper-triangular.
+    """
+    if require_real_triangular:
+        S_qz, T_qz, _, _ = sla.qz(A, B, output="real")
+        subdiag_norm = float(np.linalg.norm(np.tril(S_qz, -1), np.inf))
+        tol = 1e-12 * max(1.0, float(np.linalg.norm(S_qz, np.inf)))
+        if subdiag_norm > tol:
+            raise ValueError(
+                "Real QZ produced 2x2 quasi-triangular block(s); diagonal ratios are invalid "
+                "(use complex QZ or solve each 2x2 block directly)."
+            )
+    else:
+        S_qz, T_qz, _, _ = sla.qz(A, B, output="complex")
+    alpha = np.diag(S_qz)
+    beta = np.diag(T_qz)
+    return np.array([a / b if abs(b) > 0 else np.inf for a, b in zip(alpha, beta)])
+
+
 def qz_generalized_eigen_vs_naive_inversion(eps: float = 1e-12) -> dict[str, object]:
     """Compare Moler-Stewart QZ generalized Schur decomposition against naive B^{-1} A
-    on a near-singular regular pencil A - lambda B with fixed roots {2, 5} and a diverging
+    on a near-singular regular pencil A - lambda B with fixed real roots {2, 5} and a diverging
     branch 1 / eps (finite for every eps > 0, diverging to infinity as eps -> 0).
 
-    Note: err_fin_qz and err_fin_naive report the maximum absolute error on the fixed
-    target pair {2.0, 5.0} (not the unmeasured diverging branch 1 / eps).
+    Diagonal-ratio extraction from real QZ is restricted to this real-spectrum demonstration and
+    explicitly asserts the absence of 2x2 real-Schur blocks; target matching compares full complex
+    distances |lambda - target| without discarding imaginary parts.
     """
     # Exact eigenvalues: fixed pair {2.0, 5.0} plus diverging branch 1 / eps.
     Q_l, _ = np.linalg.qr(np.array([[1.0, 2.0, -1.0], [0.0, 1.0, 3.0], [2.0, -1.0, 1.0]]))
@@ -58,16 +85,19 @@ def qz_generalized_eigen_vs_naive_inversion(eps: float = 1e-12) -> dict[str, obj
     A = Q_l @ S_true @ Q_r.T
     B = Q_l @ T_true @ Q_r.T
 
-    # 1) QZ generalized Schur decomposition A = Q S Z^T, B = Q T Z^T (no inversion of B!)
+    # 1) Real QZ generalized Schur decomposition A = Q S Z^T, B = Q T Z^T (no inversion of B!)
     S_qz, T_qz, Q, Z = sla.qz(A, B, output="real")
+    subdiag_norm = float(np.linalg.norm(np.tril(S_qz, -1), np.inf))
+    assert subdiag_norm <= 1e-12 * max(1.0, float(np.linalg.norm(S_qz, np.inf))), (
+        "Real-QZ diagonal-ratio shortcut requires strictly upper-triangular S (no 2x2 blocks)."
+    )
     alpha = np.diag(S_qz)
     beta = np.diag(T_qz)
     qz_recon_A = float(np.linalg.norm(Q @ S_qz @ Z.T - A, 2) / np.linalg.norm(A, 2))
     qz_recon_B = float(np.linalg.norm(Q @ T_qz @ Z.T - B, 2) / np.linalg.norm(B, 2))
-    # Match the two fixed target eigenvalues {2.0, 5.0} explicitly (works for any eps > 0,
-    # including eps >= 1/5 where the diverging branch 1/eps <= 5 would otherwise be confused
-    # with the fixed pair).
-    def _match_targets(vals: np.ndarray, targets: tuple[float, float] = (2.0, 5.0)) -> float:
+
+    # Match the two fixed target eigenvalues {2.0, 5.0} using complex modulus (no real-part truncation).
+    def _match_targets(vals: np.ndarray, targets: tuple[complex, complex] = (2.0, 5.0)) -> float:
         best_cost = np.inf
         best_err = np.inf
         n_v = len(vals)
@@ -77,8 +107,8 @@ def qz_generalized_eigen_vs_naive_inversion(eps: float = 1e-12) -> dict[str, obj
                     continue
                 if not (np.isfinite(vals[i]) and np.isfinite(vals[j])):
                     continue
-                e1 = abs(float(vals[i]) - targets[0])
-                e2 = abs(float(vals[j]) - targets[1])
+                e1 = abs(complex(vals[i]) - targets[0])
+                e2 = abs(complex(vals[j]) - targets[1])
                 cost = e1 + e2
                 if cost < best_cost:
                     best_cost = cost
@@ -90,7 +120,7 @@ def qz_generalized_eigen_vs_naive_inversion(eps: float = 1e-12) -> dict[str, obj
 
     # 2) Naive B^{-1} A (can lose accuracy catastrophically as eps -> 0 due to ||B^{-1}|| ~ 1/eps)
     M_naive = sla.solve(B, A)
-    eigs_naive = np.real(np.linalg.eigvals(M_naive))
+    eigs_naive = np.linalg.eigvals(M_naive)
     err_fin_naive = _match_targets(eigs_naive)
 
     return {

@@ -5,6 +5,8 @@ Companion executable laboratory for Chapter 6 of
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import sympy as sp
 
@@ -139,12 +141,17 @@ def pseudospectrum_grid_and_weyr(
 
 
 def constructive_jordan_weyr_and_kreiss_polyak(
-    lam: float = 0.85, gamma: float = 3.0
+    lam: float = 0.85,
+    gamma: float = 3.0,
+    min_horizon: int = 60,
+    max_horizon: int = 10_000,
 ) -> dict[str, object]:
     """1. Constructively execute Algorithm 6.1 (top-down kernel chain extraction & Weyr form
     W = Pi^T J Pi) on a 5x5 nilpotent-shifted matrix with Segre (3, 2) / Weyr (2, 2, 1).
-    2. Compute discrete Kreiss constants K(A) and Henrici departure from normality Delta_F(A)
-    for A = lam I_k + gamma N_k (k=1..4), verifying K(A) <= sup_t ||A^t||_2 <= e k K(A).
+    2. Compute sampled discrete Kreiss lower estimates K_hat(A) (searching both real rays
+    z = +/- r for r > 1), empirical Kreiss-scaled comparisons e*k*K_hat(A), Henrici departure
+    Delta_F(A), and window maxima of ||A^t||_2 for A = lam I_k + gamma N_k (k=1..4), dynamically
+    extending the time horizon until a binomial tail bound certifies the global peak when |lam| < 1.
     3. Verify Polyak heavy-ball critical damping as a 2x2 defective Jordan block J_2(sqrt(beta*)).
     """
     # 1. Constructive top-down kernel chain extraction + Weyr permutation (Segre (3,2) -> Weyr (2,2,1))
@@ -196,49 +203,88 @@ def constructive_jordan_weyr_and_kreiss_polyak(
         [0, 0, 0, 0, 3],
     ]))
 
-    # 2. Discrete Kreiss constant K(A) = sup_{|z|>1} (|z|-1) ||(zI - A)^{-1}||_2 & Henrici Delta_F
-    # Real-axis grid search + bounded 1D refinement gives a sharp numerical lower estimate of K(A)
-    # (never a certified upper bound when multiplied by e * k without an independent upper bound on K).
+    # 2. Sampled discrete Kreiss lower estimate K_hat(A) <= sup_{|z|>1} (|z|-1) ||(zI - A)^{-1}||_2
+    #    & Henrici Delta_F. Searches both real rays z = +r and z = -r (r > 1) so negative real lam
+    #    is handled accurately; e*k*K_hat(A) is exposed as an empirical scaled lower estimate, NOT a
+    #    certified upper bound without an independent upper bound on K(A).
     from scipy.optimize import minimize_scalar
 
-    kreiss_rows: list[dict[str, float]] = []
-    radii = np.concatenate([1.0 + np.geomspace(1e-5, 10.0, 500), np.array([1e4])])
+    kreiss_rows: list[dict[str, float | bool | int]] = []
+    radii = np.concatenate([1.0 + np.geomspace(1e-6, 10.0, 500), np.array([1e4])])
+    abs_lam = abs(lam)
+    abs_gamma = abs(gamma)
     for k in (1, 2, 3, 4):
         Ak_mat = lam * np.eye(k)
         for i in range(k - 1):
             Ak_mat[i, i + 1] = gamma
-        # Peak over t = 0..60 (61 samples); for t >= 60 each binomial term in ||A^t||_2
-        # has consecutive ratio <= lam * 61 / (61 - (k-1)) < 0.90 and triangle sum <= 88.9 < peak_norm
+        # Dynamically extend the time horizon until every binomial envelope term strictly decreases
+        # and their sum falls below the observed window maximum (certifying the global peak).
         cur = np.eye(k)
-        peak_norm = 1.0
-        for _ in range(61):
-            peak_norm = max(peak_norm, float(np.linalg.norm(cur, 2)))
-            cur = cur @ Ak_mat
-        if k == 1:
-            # Exact sup_{|z|>1} (|z|-1)/|z-lam| = lim_{r->inf} (r-1)/(r-lam) = 1 for |lam| < 1
-            K_A = 1.0
-        else:
-            def _kreiss_obj(r: float, _mat: np.ndarray = Ak_mat, _k: int = k) -> float:
-                return (r - 1.0) * float(np.linalg.norm(np.linalg.inv(r * np.eye(_k) - _mat), 2))
+        window_peak = 1.0
+        peak_step = 0
+        certified = False
+        horizon_steps = 0
+        tail_bound = float("inf")
+        for t in range(max_horizon + 1):
+            nrm = float(np.linalg.norm(cur, 2))
+            if nrm > window_peak:
+                window_peak = nrm
+                peak_step = t
+            horizon_steps = t
+            if abs_lam < 1.0 and t >= min_horizon and t >= k - 1:
+                max_term_ratio = abs_lam * (t + 1) / (t + 2 - k)
+                if max_term_ratio < 1.0:
+                    tail_bound = sum(
+                        math.comb(t, j) * (abs_gamma**j) * (abs_lam ** (t - j))
+                        for j in range(k)
+                    )
+                    if tail_bound < window_peak:
+                        certified = True
+                        break
+            if t < max_horizon:
+                cur = cur @ Ak_mat
 
-            k_vals = [_kreiss_obj(float(r)) for r in radii]
-            best_idx = int(np.argmax(k_vals))
-            lo = float(radii[max(0, best_idx - 1)])
-            hi = float(radii[min(len(radii) - 1, best_idx + 1)])
-            res = minimize_scalar(
-                lambda r: -_kreiss_obj(float(r)),
-                bounds=(lo, hi),
-                method="bounded",
-                options={"xatol": 1e-12},
-            )
-            K_A = max(float(max(k_vals)), float(-res.fun))
+        if k == 1 and abs_lam < 1.0:
+            # Exact sup_{|z|>1} (|z|-1)/|z-lam| = lim_{r->inf} (r-1)/(r-|lam|) = 1 for |lam| < 1
+            K_lower = 1.0
+        else:
+            K_lower = 1.0
+            for ray_sign in (1.0, -1.0):
+                def _kreiss_obj(
+                    r: float,
+                    _mat: np.ndarray = Ak_mat,
+                    _k: int = k,
+                    _s: float = ray_sign,
+                ) -> float:
+                    z = _s * r
+                    return (r - 1.0) * float(np.linalg.norm(np.linalg.inv(z * np.eye(_k) - _mat), 2))
+
+                k_vals = [_kreiss_obj(float(r)) for r in radii]
+                best_idx = int(np.argmax(k_vals))
+                lo = float(radii[max(0, best_idx - 1)])
+                hi = float(radii[min(len(radii) - 1, best_idx + 1)])
+                res = minimize_scalar(
+                    lambda r: -_kreiss_obj(float(r)),
+                    bounds=(lo, hi),
+                    method="bounded",
+                    options={"xatol": 1e-12},
+                )
+                K_lower = max(K_lower, float(max(k_vals)), float(-res.fun))
+        scaled_lower = float(np.e * k * K_lower)
         henrici = float(np.sqrt(max(0.0, np.linalg.norm(Ak_mat, "fro") ** 2 - k * (lam**2))))
         kreiss_rows.append(
             {
                 "k": float(k),
-                "peak_norm": peak_norm,
-                "kreiss_K": K_A,
-                "upper_bound": float(np.e * k * K_A),
+                "window_peak_norm": window_peak,
+                "peak_norm": window_peak,
+                "peak_step": peak_step,
+                "horizon_steps": horizon_steps,
+                "peak_globally_certified": certified,
+                "tail_bound_at_horizon": float(tail_bound),
+                "kreiss_lower_est": K_lower,
+                "kreiss_K": K_lower,
+                "scaled_kreiss_lower_est": scaled_lower,
+                "upper_bound": scaled_lower,
                 "henrici_delta_F": henrici,
             }
         )
@@ -281,5 +327,10 @@ if __name__ == "__main__":
     kp = constructive_jordan_weyr_and_kreiss_polyak()
     print("Constructive Jordan/Weyr OK:", kp["jordan_weyr_ok"], "| Weyr:", kp["weyr5"])
     for r in kp["kreiss_rows"]:
-        print(f"k={int(r['k'])}: K(A)={r['kreiss_K']:.2f} <= peak={r['peak_norm']:.2f} <= e*k*K={r['upper_bound']:.1f} | Henrici={r['henrici_delta_F']:.2f}")
+        cert_tag = "certified" if r["peak_globally_certified"] else f"window<=t={r['horizon_steps']}"
+        print(
+            f"k={int(r['k'])}: K_hat={r['kreiss_lower_est']:.2f} <= peak={r['window_peak_norm']:.2f} "
+            f"(t*={r['peak_step']}, {cert_tag}) | e*k*K_hat={r['scaled_kreiss_lower_est']:.1f} | "
+            f"Henrici={r['henrici_delta_F']:.2f}"
+        )
     print(f"Polyak J_2(0.5) OK={kp['polyak_defective_ok']} | err15={kp['polyak_err_15']:.2e} vs GD={kp['gd_err_15']:.2e} ({kp['polyak_speedup_ratio']:.1f}x)")
