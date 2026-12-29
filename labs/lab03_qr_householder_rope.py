@@ -45,12 +45,13 @@ def householder_qr(A: np.ndarray, positive_diag: bool = True) -> tuple[np.ndarra
     """Scale-safe Householder reflection reduced QR factorization (backward stable in float64).
 
     Uses an overflow-safe hypot reduction for each active column norm, assigns the reflected
-    active diagonal directly, and applies power-of-two range guards on trailing columns only
-    near float64 overflow/underflow limits so intermediate reflections avoid spurious overflow
-    while mixed-scale columns preserve small subdiagonal entries. When positive_diag=True
-    (default), enforces R[k, k] >= 0 via diagonal sign flip (Mezzadri normalization), yielding
-    the unique reduced QR factorization when A has full column rank (for m > n, full m x m
-    orthogonal completions Q remain non-unique on the orthogonal complement of col(A)).
+    active diagonal directly, and updates trailing columns strictly on supp(v) (rows where
+    v_i != 0) with selective power-of-two scaling near float64 overflow/underflow limits so
+    untouched components (v_i == 0) and small entries are never shifted down into subnormal
+    underflow. When positive_diag=True (default), enforces R[k, k] >= 0 via diagonal sign flip
+    (Mezzadri normalization), yielding the unique reduced QR factorization when A has full
+    column rank (for m > n, full m x m orthogonal completions Q remain non-unique on the
+    orthogonal complement of col(A)).
     """
     m, n = A.shape
     R = A.astype(float).copy()
@@ -74,24 +75,32 @@ def householder_qr(A: np.ndarray, positive_diag: bool = True) -> tuple[np.ndarra
         v /= math.hypot(*v)
         R[k, k] = -sign * active_norm
         R[k + 1 :, k] = 0.0
+        nz = v != 0.0
+        vs = v[nz]
         for j in range(k + 1, n):
             col = R[k:, j]
-            cmax = float(np.max(np.abs(col)))
+            cs = col[nz]
+            cmax = float(np.max(np.abs(cs)))
             if cmax == 0.0:
                 continue
             if cmax > hi_guard:
-                col_s = np.ldexp(col, -shift)
-                col_s = col_s - 2.0 * v * float(v @ col_s)
-                if math.isfinite(math.hypot(*col)):
-                    lim = np.ldexp(fmax, -shift)
-                    col_s = np.clip(col_s, -lim, lim)
-                R[k:, j] = np.ldexp(col_s, shift)
+                ds = 2.0 * vs * float(vs @ np.ldexp(cs, -shift))
+                big = (np.abs(cs) > hi_guard) | (np.abs(ds) > np.ldexp(fmax, -shift - 1))
+                out = cs.copy()
+                if np.any(big):
+                    rs = np.ldexp(cs[big], -shift) - ds[big]
+                    if math.isfinite(math.hypot(*cs)):
+                        lim = np.ldexp(fmax, -shift)
+                        rs = np.clip(rs, -lim, lim)
+                    out[big] = np.ldexp(rs, shift)
+                if np.any(~big):
+                    out[~big] = cs[~big] - np.ldexp(ds[~big], shift)
+                col[nz] = out
             elif cmax < lo_guard:
-                col_s = np.ldexp(col, shift)
-                col_s = col_s - 2.0 * v * float(v @ col_s)
-                R[k:, j] = np.ldexp(col_s, -shift)
+                cs_s = np.ldexp(cs, shift)
+                col[nz] = np.ldexp(cs_s - 2.0 * vs * float(vs @ cs_s), -shift)
             else:
-                R[k:, j] = col - 2.0 * v * float(v @ col)
+                col[nz] = cs - 2.0 * vs * float(vs @ cs)
         Q[:, k:] -= 2.0 * np.outer(Q[:, k:] @ v, v)
     Q_red, R_red = Q[:, :n], R[:n, :n]
     if positive_diag:

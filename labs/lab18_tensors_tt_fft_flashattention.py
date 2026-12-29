@@ -184,10 +184,14 @@ def flashattention_and_monarch_study(seed: int = 19) -> dict[str, object]:
     mem_std_mb = [n_heads * (L * L + 3 * L * d_head) * 2.0 / (1024**2) for L in seq_lens]
     mem_flash_mb = [n_heads * (B_tile * B_tile + 3 * L * d_head) * 2.0 / (1024**2) for L in seq_lens]
 
-    # 2) Exact Monarch structured factorization M = P_out L P_in R on n = 64 unitary DFT matrix
-    # Following Dao et al. (2022), L has m=n/b blocks of size b x b and R has b blocks of size m x m,
-    # total params = b*m^2 + m*b^2 = n*(b + n/b) (minimum 2 n^{3/2} = 1024 at b = sqrt(n) = 8, 4x compression).
-    # Exact projection onto Monarch class via rank-1 SVD on each (j, k) subblock of permuted target!
+    # 2) Exact Monarch structured factorization M = P_out L P_mid R P_in on n = 64 unitary DFT matrix
+    # Following Dao et al. (2022), for an integer divisor b | n (m = n // b), L has m blocks of size b x b
+    # and R has b blocks of size m x m, storing n*(b + n/b) >= 2 n^{3/2} parameters (continuous lower bound
+    # attained when n is a perfect square at b = sqrt(n); among divisors b | n, the optimal choice is closest
+    # to sqrt(n) on a log scale; e.g., at prime n = 67, b in {1, 67} gives 4556 > 4489 unless padded).
+    # At balance b = sqrt(n) = 8, parameter count is 1024 (4x compression) with O(n^{3/2}) matvec flops
+    # via two batched block-diagonal products. Here we test 3 of the 7 divisors of n = 64: b in (4, 8, 16).
+    # Exact projection onto Monarch class via rank-1 SVD on each (i1, j1) subblock of permuted target!
     n_m = 64
     F64 = sla.dft(n_m, scale="sqrtn")  # exact unitary 64x64 DFT matrix
     monarch_rows: list[dict[str, float]] = []

@@ -149,9 +149,11 @@ def constructive_jordan_weyr_and_kreiss_polyak(
     """1. Constructively execute Algorithm 6.1 (top-down kernel chain extraction & Weyr form
     W = Pi^T J Pi) on a 5x5 nilpotent-shifted matrix with Segre (3, 2) / Weyr (2, 2, 1).
     2. Compute sampled discrete Kreiss lower estimates K_hat(A) (searching both real rays
-    z = +/- r for r > 1), empirical Kreiss-scaled comparisons e*k*K_hat(A), Henrici departure
+    z = +/- r for r > 1), empirical Kreiss-scaled lower comparisons e*k*K_hat(A), Henrici departure
     Delta_F(A), and window maxima of ||A^t||_2 for A = lam I_k + gamma N_k (k=1..4), dynamically
-    extending the time horizon until a binomial tail bound certifies the global peak when |lam| < 1.
+    extending the time horizon up to max_horizon until either a binomial tail bound certifies the
+    global peak (when |lam| < 1) or the iteration cap is reached (returning the observed peak
+    strictly as a finite-window maximum with certified_upper_bound = inf when uncertified).
     3. Verify Polyak heavy-ball critical damping as a 2x2 defective Jordan block J_2(sqrt(beta*)).
     """
     # 1. Constructive top-down kernel chain extraction + Weyr permutation (Segre (3,2) -> Weyr (2,2,1))
@@ -271,6 +273,9 @@ def constructive_jordan_weyr_and_kreiss_polyak(
                 )
                 K_lower = max(K_lower, float(max(k_vals)), float(-res.fun))
         scaled_lower = float(np.e * k * K_lower)
+        # Only report a finite certified upper bound when the binomial tail bound proved
+        # ||A^t||_2 < window_peak for all t >= horizon_steps; never alias e*k*K_hat as an upper bound.
+        certified_upper = float(window_peak) if certified else float("inf")
         henrici = float(np.sqrt(max(0.0, np.linalg.norm(Ak_mat, "fro") ** 2 - k * (lam**2))))
         kreiss_rows.append(
             {
@@ -284,7 +289,10 @@ def constructive_jordan_weyr_and_kreiss_polyak(
                 "kreiss_lower_est": K_lower,
                 "kreiss_K": K_lower,
                 "scaled_kreiss_lower_est": scaled_lower,
-                "upper_bound": scaled_lower,
+                "certified_upper_bound": certified_upper,
+                # Deprecated compatibility alias for certified_upper_bound (equals window_peak
+                # only when peak_globally_certified is True, else inf).
+                "upper_bound": certified_upper,
                 "henrici_delta_F": henrici,
             }
         )

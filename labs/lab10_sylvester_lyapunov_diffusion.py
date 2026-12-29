@@ -34,7 +34,7 @@ def verify_sylvester_kronecker_symbolic() -> dict[str, object]:
 
 
 def _max_component_abs(arr: np.ndarray) -> float:
-    """Overflow-safe max(|Re|, |Im|) across entries of a real or complex array."""
+    """Overflow-safe componentwise maximum max(|Re|, |Im|) across a real or complex array."""
     if arr.size == 0:
         return 0.0
     if np.iscomplexobj(arr):
@@ -43,13 +43,71 @@ def _max_component_abs(arr: np.ndarray) -> float:
 
 
 def _ldexp_array(arr: np.ndarray, exp: int) -> np.ndarray:
-    """Exact binary power-of-two scaling arr * 2**exp without mantissa rounding."""
+    """Binary power-of-two scaling arr * 2**exp (exact whenever nonzero entries do not underflow)."""
     if exp == 0:
         return arr.copy()
-    with np.errstate(over="ignore"):
+    with np.errstate(over="ignore", under="ignore"):
         if np.iscomplexobj(arr):
             return np.ldexp(arr.real, exp) + 1j * np.ldexp(arr.imag, exp)
         return np.ldexp(arr, exp)
+
+
+def _has_underflowed_nonzero(orig: np.ndarray, scaled: np.ndarray) -> bool:
+    """Return True if shifting `orig` to `scaled` flushed any nonzero real/imag component to zero."""
+    if np.iscomplexobj(orig):
+        return bool(
+            np.any((orig.real != 0.0) & (scaled.real == 0.0))
+            or np.any((orig.imag != 0.0) & (scaled.imag == 0.0))
+        )
+    return bool(np.any((orig != 0.0) & (scaled == 0.0)))
+
+
+def _split_rhs_exponent_bands(C: np.ndarray, band_width: int = 512) -> list[tuple[np.ndarray, int]]:
+    """Decompose C into disjoint binary-exponent bands C = sum_k C^{(k)} so each nonzero band
+    has componentwise max(|Re|, |Im|) in [2^{e_k-1}, 2^{e_k}) and internal dynamic range <= 2^{band_width}.
+
+    Leaves C == 0 unscaled as [(C, 0)]. For ordinary inputs (spread <= 512 bits ~ 10^{154}),
+    returns a single band with zero overhead; for extreme mixed-scale inputs such as
+    diag(1e200, 1e-200), prevents global scaling from erasing small nonzero entries.
+    """
+    if _max_component_abs(C) == 0.0:
+        return [(C.copy(), 0)]
+
+    if not np.iscomplexobj(C):
+        nz = C != 0.0
+        _, exps = np.frexp(np.abs(C))
+        remaining = nz.copy()
+        bands: list[tuple[np.ndarray, int]] = []
+        while np.any(remaining):
+            e_max = int(np.max(exps[remaining]))
+            in_band = remaining & (exps >= e_max - band_width)
+            band = np.where(in_band, C, 0.0)
+            bands.append((band, e_max))
+            remaining &= ~in_band
+        return bands
+
+    nz_r = C.real != 0.0
+    nz_i = C.imag != 0.0
+    _, exps_r = np.frexp(np.abs(C.real))
+    _, exps_i = np.frexp(np.abs(C.imag))
+    rem_r = nz_r.copy()
+    rem_i = nz_i.copy()
+    bands = []
+    while np.any(rem_r) or np.any(rem_i):
+        candidates: list[int] = []
+        if np.any(rem_r):
+            candidates.append(int(np.max(exps_r[rem_r])))
+        if np.any(rem_i):
+            candidates.append(int(np.max(exps_i[rem_i])))
+        e_max = max(candidates)
+        in_r = rem_r & (exps_r >= e_max - band_width)
+        in_i = rem_i & (exps_i >= e_max - band_width)
+        band_r = np.where(in_r, C.real, 0.0)
+        band_i = np.where(in_i, C.imag, 0.0)
+        bands.append((band_r + 1j * band_i, e_max))
+        rem_r &= ~in_r
+        rem_i &= ~in_i
+    return bands
 
 
 def bartels_stewart_sylvester(A: np.ndarray, B: np.ndarray, C: np.ndarray) -> np.ndarray:
@@ -58,12 +116,12 @@ def bartels_stewart_sylvester(A: np.ndarray, B: np.ndarray, C: np.ndarray) -> np
     reducing to column-by-column O(mn(m+n)) triangular back-substitution.
 
     Preserves complex output whenever any of A, B, or C is complex (never discarding small
-    imaginary solutions), returns real float64 whenever all inputs are real, and jointly scales
-    (A, B) and C by exact powers of two (frexp/ldexp) prior to Schur reduction and triangular
-    coefficient sums so uniform extreme scales (e.g., A = B = C = [1e308]) solve without overflow.
-    Remaining teaching-solver limits: extreme scale disparity between A and B can underflow the
-    smaller operator relative to the larger, and true solutions exceeding binary64 range raise
-    OverflowError.
+    imaginary solutions) and returns real float64 whenever all inputs are real. Scales (A, B)
+    jointly by 2^{-e_ab} using componentwise max(|Re|, |Im|) (signaling FloatingPointError if
+    extreme operator scale disparity underflows a nonzero entry in A or B), leaves C = 0 at
+    zero, and partitions nonzero C into exponent bands of width <= 512 bits so mixed-scale
+    right-hand sides (e.g., C = diag(1e200, 1e-200)) solve componentwise without erasing small
+    nonzero entries. True solutions exceeding binary64 range raise OverflowError.
     """
     A_arr = np.asarray(A)
     B_arr = np.asarray(B)
@@ -77,37 +135,49 @@ def bartels_stewart_sylvester(A: np.ndarray, B: np.ndarray, C: np.ndarray) -> np
     if not (np.all(np.isfinite(A_arr)) and np.all(np.isfinite(B_arr)) and np.all(np.isfinite(C_arr))):
         raise ValueError("Inputs A, B, and C must contain only finite entries.")
 
-    # Exact power-of-two scaling of (A, B) by 2^{-e_ab} and C by 2^{-e_c}:
-    # A_s X_s + X_s B_s = C_s  ==>  X = 2^{e_c - e_ab} X_s with zero mantissa rounding.
+    # Binary exponent shift of (A, B) by 2^{-e_ab} using componentwise max(|Re|, |Im|).
     max_ab = max(_max_component_abs(A_arr), _max_component_abs(B_arr))
-    max_c = _max_component_abs(C_arr)
     e_ab = math.frexp(max_ab)[1] if max_ab > 0.0 else 0
-    e_c = math.frexp(max_c)[1] if max_c > 0.0 else 0
 
     A_s = _ldexp_array(A_arr, -e_ab)
     B_s = _ldexp_array(B_arr, -e_ab)
-    C_s = _ldexp_array(C_arr, -e_c)
+    if _has_underflowed_nonzero(A_arr, A_s) or _has_underflowed_nonzero(B_arr, B_s):
+        raise FloatingPointError(
+            "Joint power-of-two scaling underflowed a nonzero entry in A or B due to extreme scale disparity."
+        )
 
     T_A, U = sla.schur(A_s, output="complex")
     S_B, V = sla.schur(B_s, output="complex")
-    F = U.conj().T @ C_s @ V
-    m, n = C_s.shape
-    Y = np.zeros((m, n), dtype=np.complex128)
+    m, n = C_arr.shape
     I_m = np.eye(m, dtype=np.complex128)
-    # Solve T_A Y + Y S_B = F column-by-column (S_B upper-triangular, T_A upper-triangular)
-    for j in range(n):
-        rhs = F[:, j].copy()
-        if j > 0:
-            rhs -= Y[:, :j] @ S_B[:j, j]
-        Y[:, j] = sla.solve_triangular(T_A + S_B[j, j] * I_m, rhs, lower=False)
-    X_s = U @ Y @ V.conj().T
-    if not is_complex:
-        # For real A, B, C with sigma(A) cap sigma(-B) = empty, the unique solution is real.
-        X_s = X_s.real
-    X = _ldexp_array(X_s, e_c - e_ab)
-    if not np.all(np.isfinite(X)):
-        raise OverflowError("Sylvester solution exceeds finite binary64 range.")
-    return X
+    X_total = np.zeros((m, n), dtype=dtype)
+
+    # Linearity in C: solve each exponent band C^{(k)} reusing (T_A, U, S_B, V), leaving C = 0 at 0.
+    for C_band, e_c in _split_rhs_exponent_bands(C_arr):
+        C_s = _ldexp_array(C_band, -e_c)
+        if _has_underflowed_nonzero(C_band, C_s):
+            raise FloatingPointError(
+                "Right-hand side band scaling unexpectedly underflowed a nonzero entry of C."
+            )
+        F = U.conj().T @ C_s @ V
+        Y = np.zeros((m, n), dtype=np.complex128)
+        for j in range(n):
+            rhs = F[:, j].copy()
+            if j > 0:
+                rhs -= Y[:, :j] @ S_B[:j, j]
+            Y[:, j] = sla.solve_triangular(T_A + S_B[j, j] * I_m, rhs, lower=False)
+        X_s = U @ Y @ V.conj().T
+        if not is_complex:
+            # For real A, B, C with sigma(A) cap sigma(-B) = empty, the unique solution is real.
+            X_s = X_s.real
+        X_band = _ldexp_array(X_s, e_c - e_ab)
+        if not np.all(np.isfinite(X_band)):
+            raise OverflowError("Sylvester solution exceeds finite binary64 range.")
+        with np.errstate(over="ignore"):
+            X_total = X_total + X_band
+        if not np.all(np.isfinite(X_total)):
+            raise OverflowError("Sylvester solution exceeds finite binary64 range.")
+    return X_total
 
 
 def verify_bartels_stewart_and_lyapunov(n: int = 12, seed: int = 11) -> dict[str, float]:

@@ -42,21 +42,31 @@ def verify_regular_and_singular_pencils_symbolic() -> dict[str, object]:
     }
 
 
+def _has_real_schur_2x2_block(S_qz: np.ndarray) -> bool:
+    """Detect any 2x2 real-Schur block via structural nonzeros below the main diagonal.
+
+    LAPACK's real QZ (DGGES) sets exact zeros below every 1x1 block and places a structural
+    nonzero on the first subdiagonal S[i+1, i] for every 2x2 block, independent of global scale
+    (avoiding absolute tolerance floors that miss genuine 2x2 blocks at tiny common rescalings).
+    """
+    return bool(np.any(np.tril(S_qz, -1) != 0.0))
+
+
 def qz_generalized_eigenvalues(
     A: np.ndarray, B: np.ndarray, *, require_real_triangular: bool = False
 ) -> np.ndarray:
     """Extract generalized eigenvalues of a regular pencil A - lambda B via QZ.
 
-    When `require_real_triangular=True`, computes real QZ and strictly verifies that S is
-    upper-triangular (no 2x2 real-Schur blocks) before reading diagonal ratios S_ii / T_ii;
-    any 2x2 real-Schur block raises ValueError so complex-conjugate pairs are never misread.
-    Otherwise uses complex QZ (output='complex'), where S and T are always strictly upper-triangular.
+    When `require_real_triangular=True`, computes real QZ and inspects the structural
+    subdiagonal of S to verify that S is upper-triangular (with all real Schur blocks of
+    size 1) before reading diagonal ratios S_ii / T_ii; any structural nonzero marking a
+    2x2 real-Schur block raises ValueError regardless of global matrix scale so complex-
+    conjugate pairs are never misread. Otherwise uses complex QZ (output='complex'), where
+    S and T are always upper-triangular (all diagonal blocks of size 1).
     """
     if require_real_triangular:
         S_qz, T_qz, _, _ = sla.qz(A, B, output="real")
-        subdiag_norm = float(np.linalg.norm(np.tril(S_qz, -1), np.inf))
-        tol = 1e-12 * max(1.0, float(np.linalg.norm(S_qz, np.inf)))
-        if subdiag_norm > tol:
+        if _has_real_schur_2x2_block(S_qz):
             raise ValueError(
                 "Real QZ produced 2x2 quasi-triangular block(s); diagonal ratios are invalid "
                 "(use complex QZ or solve each 2x2 block directly)."
@@ -87,9 +97,9 @@ def qz_generalized_eigen_vs_naive_inversion(eps: float = 1e-12) -> dict[str, obj
 
     # 1) Real QZ generalized Schur decomposition A = Q S Z^T, B = Q T Z^T (no inversion of B!)
     S_qz, T_qz, Q, Z = sla.qz(A, B, output="real")
-    subdiag_norm = float(np.linalg.norm(np.tril(S_qz, -1), np.inf))
-    assert subdiag_norm <= 1e-12 * max(1.0, float(np.linalg.norm(S_qz, np.inf))), (
-        "Real-QZ diagonal-ratio shortcut requires strictly upper-triangular S (no 2x2 blocks)."
+    assert not _has_real_schur_2x2_block(S_qz), (
+        "Real-QZ diagonal-ratio shortcut requires upper-triangular S "
+        "(with all real Schur blocks of size 1)."
     )
     alpha = np.diag(S_qz)
     beta = np.diag(T_qz)

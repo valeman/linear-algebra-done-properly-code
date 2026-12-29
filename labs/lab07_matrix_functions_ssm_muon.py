@@ -5,6 +5,7 @@ Companion executable laboratory for Chapter 7 of
 """
 from __future__ import annotations
 
+import math
 import numpy as np
 import scipy.linalg as la
 import sympy as sp
@@ -143,16 +144,50 @@ def ssm_discretization_benchmark(
     return rows
 
 
+def _safe_frobenius_prescale(M: np.ndarray) -> tuple[np.ndarray, float, int]:
+    """Scale a nonzero finite matrix M by an exact power of two so max|M_s| in [0.5, 1)
+    before computing ||M_s||_F, preventing overflow/underflow in squaring.
+
+    Returns (M_scaled / frob_scaled, frob_scaled, exp) so that:
+      - ||M||_F = 2^exp * frob_scaled,
+      - M / ||M||_F = M_scaled / frob_scaled (unit Frobenius norm, zero SVD calls).
+    Raises ValueError if M is non-finite or identically zero.
+    """
+    M_arr = np.asarray(M, dtype=float)
+    if M_arr.size == 0 or not np.all(np.isfinite(M_arr)):
+        raise ValueError("Input matrix must be non-empty and contain only finite entries.")
+    max_abs = float(np.max(np.abs(M_arr)))
+    if max_abs == 0.0:
+        raise ValueError("Input matrix must be nonzero for Newton-Schulz Frobenius scaling.")
+    _, exp = math.frexp(max_abs)
+    M_scaled = np.ldexp(M_arr, -exp)
+    frob_scaled = float(np.linalg.norm(M_scaled, "fro"))
+    return M_scaled / frob_scaled, frob_scaled, exp
+
+
+def _safe_scale_by_sqrt_frob(M: np.ndarray, frob_scaled: float, exp: int, *, invert: bool) -> np.ndarray:
+    """Multiply M by (2^exp * frob_scaled)^{-1/2} (invert=True) or ^{+1/2} (invert=False)
+    using separate integer exponent halving and O(1) mantissa square root.
+    """
+    q, r = divmod(exp, 2)
+    sqrt_mant = math.sqrt(math.ldexp(frob_scaled, r))
+    if invert:
+        return np.ldexp(M / sqrt_mant, -q)
+    return np.ldexp(M * sqrt_mant, q)
+
+
 def newton_schulz_polar_kernel(
     G: np.ndarray, n_iter: int = 15, record_iterates: bool = False
 ) -> np.ndarray | tuple[np.ndarray, list[np.ndarray]]:
     """Strictly SVD-free, matrix-multiply-only Newton-Schulz polar iteration (Muon core).
 
-    Initializes via O(mn) Frobenius scaling X_0 = G / ||G||_F (guaranteeing ||X_0||_2 <= 1 < sqrt(3))
-    and applies X_{k+1} = 0.5 X_k (3 I - X_k^T X_k) with zero SVD or eigendecomposition calls.
+    Pre-scales G by an exact power of two derived from max|G| before evaluating ||G||_F so
+    extreme scales (e.g. 1e200 * I, 1e-200 * I) never overflow or underflow, then applies
+    X_{k+1} = 0.5 X_k (3 I - X_k^T X_k) with zero SVD or eigendecomposition calls.
+    Rejects zero input with ValueError.
     """
-    X = G / float(np.linalg.norm(G, "fro"))
-    I_n = np.eye(G.shape[1], dtype=X.dtype)
+    X, _, _ = _safe_frobenius_prescale(G)
+    I_n = np.eye(X.shape[1], dtype=X.dtype)
     history: list[np.ndarray] = [X.copy()] if record_iterates else []
     for _ in range(n_iter):
         X = 0.5 * X @ (3.0 * I_n - X.T @ X)
@@ -166,24 +201,26 @@ def coupled_newton_schulz_inv_sqrt_kernel(
 ) -> np.ndarray | tuple[np.ndarray, list[np.ndarray]]:
     """Strictly SVD-free coupled Newton-Schulz iteration for SPD A^{-1/2} (Shampoo core).
 
-    Uses O(n^2) Frobenius scaling s = ||A||_F (guaranteeing spectrum of A / s in (0, 1] < 3),
+    Pre-scales A by an exact power of two from max|A| before forming s = ||A||_F so
+    spectrum(A / s) lies in (0, 1] < 3 without squaring overflow/underflow, iterates
     Y_0 = A / s, Z_0 = I, T_k = 0.5 (3 I - Z_k Y_k), Y_{k+1} = Y_k T_k, Z_{k+1} = T_k Z_k,
-    returning Z_k / sqrt(s) -> A^{-1/2} with zero SVD or eigendecomposition calls.
+    and restores Z_k / sqrt(s) -> A^{-1/2} via separate exponent/mantissa square roots
+    with zero SVD or eigendecomposition calls. Rejects zero input with ValueError.
     """
-    n = A.shape[0]
+    Y, frob_scaled, exp = _safe_frobenius_prescale(A)
+    n = Y.shape[0]
     I_n = np.eye(n, dtype=float)
-    scale = float(np.linalg.norm(A, "fro"))
-    sqrt_scale = float(np.sqrt(scale))
-    Y = A / scale
     Z = I_n.copy()
-    history: list[np.ndarray] = [Z / sqrt_scale] if record_iterates else []
+    history: list[np.ndarray] = (
+        [_safe_scale_by_sqrt_frob(Z, frob_scaled, exp, invert=True)] if record_iterates else []
+    )
     for _ in range(n_iter):
         T = 0.5 * (3.0 * I_n - Z @ Y)
         Y = Y @ T
         Z = T @ Z
         if record_iterates:
-            history.append(Z / sqrt_scale)
-    Z_out = Z / sqrt_scale
+            history.append(_safe_scale_by_sqrt_frob(Z, frob_scaled, exp, invert=True))
+    Z_out = _safe_scale_by_sqrt_frob(Z, frob_scaled, exp, invert=True)
     return (Z_out, history) if record_iterates else Z_out
 
 
@@ -255,11 +292,12 @@ def newton_schulz_polar_and_inv_sqrt(
 
 
 def quintic_muon_and_higham_instability_demo(seed: int = 31) -> dict[str, object]:
-    """Verify (1) 5-step quintic Muon polynomial (a=3.4445, b=-4.7750, c=2.0315)
+    """Verify (1) Muon's 5-step quintic polar polynomial (a=3.4445, b=-4.7750, c=2.0315)
     lifting small singular values into [0.68, 1.25] and (2) Higham's conditional
-    instability warning for coupled Newton-Schulz on ill-conditioned SPD matrices.
+    instability warning for Shampoo's coupled matrix-root Newton-Schulz on ill-conditioned SPD
+    matrices (distinct from Muon's polar iteration).
     """
-    # 1) 5-step tuned quintic odd polynomial on [0.02, 1.0]
+    # 1) 5-step tuned quintic odd polynomial on [0.02, 1.0] (Muon polar orthogonalization)
     a, b, c = 3.4445, -4.7750, 2.0315
     s0 = np.geomspace(0.02, 1.0, 20)
     s_cubic = s0.copy()
@@ -277,14 +315,7 @@ def quintic_muon_and_higham_instability_demo(seed: int = 31) -> dict[str, object
         eigs = np.geomspace(1.0, 1.0 / cond, n)
         A = (Q * eigs) @ Q.T
         A_ref = (Q * (1.0 / np.sqrt(eigs))) @ Q.T
-        scale = float(np.linalg.norm(A, "fro"))
-        Y = A / scale
-        Z = np.eye(n)
-        for _ in range(35):
-            T = 0.5 * (3.0 * np.eye(n) - Z @ Y)
-            Y = Y @ T
-            Z = T @ Z
-        Z_out = Z / np.sqrt(scale)
+        Z_out = coupled_newton_schulz_inv_sqrt_kernel(A, n_iter=35, record_iterates=False)
         errs_by_cond[label] = float(np.linalg.norm(Z_out - A_ref, 2) / np.linalg.norm(A_ref, 2))
 
     return {
@@ -297,9 +328,11 @@ def quintic_muon_and_higham_instability_demo(seed: int = 31) -> dict[str, object
 
 
 def shampoo_inv_fourth_root_and_rect_muon(seed: int = 37) -> dict[str, float]:
-    """Verify (1) exact two-pass coupled Newton-Schulz for Shampoo A^{-1/4} using
-    Y_k * sqrt(s) -> (A^{-1/2})^{+1/2} = A^{-1/4} (never Z_k / sqrt(s), which yields A^{+1/4}),
-    and (2) rectangular m x n (32 x 16) Muon polar orthogonalization.
+    """Verify two distinct Newton-Schulz families separately:
+    (1) Shampoo's two-pass coupled matrix-root Newton-Schulz for SPD A^{-1/4} using
+        Y_k * sqrt(s) -> (A^{-1/2})^{+1/2} = A^{-1/4} (distinct from polar orthogonalization:
+        at scalar 16, polar is 1 while 16^{-1/4} = 1/2), and
+    (2) Muon's rectangular m x n (32 x 16) polar orthogonalization via cubic/quintic polar updates.
     """
     rng = np.random.default_rng(seed)
     n = 12
@@ -309,13 +342,16 @@ def shampoo_inv_fourth_root_and_rect_muon(seed: int = 37) -> dict[str, float]:
     A_m14_exact = (Q * (eigs ** (-0.25))) @ Q.T
 
     def coupled_ns(M: np.ndarray, steps: int = 18) -> tuple[np.ndarray, np.ndarray]:
-        s = float(np.linalg.norm(M, "fro"))
-        Y, Z = M / s, np.eye(M.shape[0])
+        Y, frob_scaled, exp = _safe_frobenius_prescale(M)
+        Z = np.eye(Y.shape[0])
         for _ in range(steps):
-            T = 0.5 * (3.0 * np.eye(M.shape[0]) - Z @ Y)
+            T = 0.5 * (3.0 * np.eye(Y.shape[0]) - Z @ Y)
             Y = Y @ T
             Z = T @ Z
-        return Y * np.sqrt(s), Z / np.sqrt(s)  # (M^{+1/2}, M^{-1/2})
+        return (
+            _safe_scale_by_sqrt_frob(Y, frob_scaled, exp, invert=False),
+            _safe_scale_by_sqrt_frob(Z, frob_scaled, exp, invert=True),
+        )  # (M^{+1/2}, M^{-1/2})
 
     A_p12, A_m12 = coupled_ns(A)
     # Pass 2 on A^{-1/2}: forward factor Y*sqrt(s) gives (A^{-1/2})^{+1/2} = A^{-1/4}!
@@ -330,10 +366,7 @@ def shampoo_inv_fourth_root_and_rect_muon(seed: int = 37) -> dict[str, float]:
     G = rng.standard_normal((32, 16))
     U_g, _, Vt_g = np.linalg.svd(G, full_matrices=False)
     polar_ref = U_g @ Vt_g
-    X = G / np.linalg.norm(G, "fro")
-    I16 = np.eye(16)
-    for _ in range(18):
-        X = 0.5 * X @ (3.0 * I16 - X.T @ X)
+    X = newton_schulz_polar_kernel(G, n_iter=18, record_iterates=False)
     rect_polar_err = float(np.linalg.norm(X - polar_ref, 2))
 
     return {

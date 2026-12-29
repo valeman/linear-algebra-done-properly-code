@@ -20,15 +20,35 @@ def _exact_symbolic_inertia_from_diag(D: sp.Matrix) -> tuple[int, int, int]:
 
 
 def _exact_sturm_inertia(M: sp.Matrix) -> tuple[int, int, int]:
-    """Certify exact Sylvester inertia of a rational symmetric matrix via Sturm root counting over Q."""
+    """Certify exact Sylvester inertia of a rational symmetric matrix via square-free Sturm
+    root counting over Q, weighting each square-free factor's interval root count by its
+    algebraic multiplicity and asserting n_pos + n_neg + n_zero == n.
+    """
+    n = M.rows
+    if n != M.cols:
+        raise ValueError(f"Expected a square matrix (got {M.rows}x{M.cols}).")
+    if M != M.T:
+        raise ValueError("Exact Sturm inertia requires a symmetric matrix over Q.")
+    if n == 0:
+        return (0, 0, 0)
     lam = sp.Symbol("lambda")
     poly = sp.Poly(M.charpoly(lam).as_expr(), lam, domain="QQ")
+    n_pos = 0
+    n_neg = 0
     n_zero = 0
-    while poly.eval(0) == 0:
-        n_zero += 1
-        poly = sp.Poly(sp.exquo(poly.as_expr(), lam), lam, domain="QQ")
-    n_pos = int(poly.count_roots(0, None))
-    n_neg = int(poly.count_roots(None, 0))
+    _, sqf_factors = poly.sqf_list()
+    for factor, mult in sqf_factors:
+        mult_int = int(mult)
+        if factor.eval(0) == 0:
+            n_zero += mult_int
+            factor = sp.Poly(sp.exquo(factor.as_expr(), lam), lam, domain="QQ")
+        if factor.degree() > 0:
+            n_pos += mult_int * int(factor.count_roots(0, None))
+            n_neg += mult_int * int(factor.count_roots(None, 0))
+    if n_pos + n_neg + n_zero != n:
+        raise AssertionError(
+            f"Sturm inertia counts ({n_pos}, {n_neg}, {n_zero}) do not sum to matrix order {n}."
+        )
     return (n_pos, n_neg, n_zero)
 
 

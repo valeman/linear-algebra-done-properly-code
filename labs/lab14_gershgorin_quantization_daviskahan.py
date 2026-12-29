@@ -9,26 +9,52 @@ import numpy as np
 import sympy as sp
 
 
-def verify_gershgorin_and_weyl_symbolic() -> dict[str, object]:
-    """Verify Gershgorin disk containment & diagonal-similarity tightening on an exact
-    3x3 matrix, plus Weyl's eigenvalue inequality on an exact 2x2 symmetric pair.
+def verify_gershgorin_numeric_and_weyl_symbolic() -> dict[str, object]:
+    """Illustrate Gershgorin disk containment & diagonal-similarity tightening numerically
+    (NumPy binary64 eigenvalues, cross-checked via certified rational root isolation in
+    SymPy), and symbolically verify Weyl's eigenvalue inequality on an exact 2x2 rational
+    symmetric pair in SymPy.
     """
-    # Matrix A with isolated 3rd Gershgorin disk: centers {1, 2, 10}, radii {0.6, 0.6, 0.4}
+    # Part 1: Numerical binary64 illustration of Gershgorin disks (centers {1, 2, 10}, radii {0.6, 0.6, 0.4})
     A = np.array([[1.0, 0.4, 0.2], [0.5, 2.0, 0.1], [0.2, 0.2, 10.0]])
     centers = np.diag(A)
     radii = np.sum(np.abs(A), axis=1) - np.abs(centers)
     eigs = np.linalg.eigvals(A)
 
-    # Check every eigenvalue lies in the union of Gershgorin disks
+    # Numerical containment check on binary64 eigenvalues
     all_inside = all(any(abs(ev - c) <= r + 1e-12 for c, r in zip(centers, radii)) for ev in eigs)
     # Isolated disk 3: center 10, radius 0.4 -> contains exactly 1 real eigenvalue in [9.6, 10.4]
     in_disk3 = [ev for ev in eigs if abs(ev - centers[2]) <= radii[2] + 1e-12]
-    # Diagonal similarity D = diag(1, 1, 5) shrinks row-3 radius from 0.4 to 0.08!
+    # Diagonal similarity D = diag(1, 1, 5) shrinks row-3 radius from 0.4 to 0.08
     D = np.diag([1.0, 1.0, 5.0])
     A_sim = np.diag([1.0, 1.0, 0.2]) @ A @ D
     r3_tight = float(np.sum(np.abs(A_sim[2])) - abs(A_sim[2, 2]))
 
-    # Exact SymPy Weyl check on symmetric A0 + E (symbolic comparison + float summary)
+    # Certified rational-interval SymPy check of the exact rational Gershgorin matrix
+    lam = sp.Symbol("lam")
+    A_rat = sp.Matrix(
+        [
+            [sp.Integer(1), sp.Rational(2, 5), sp.Rational(1, 5)],
+            [sp.Rational(1, 2), sp.Integer(2), sp.Rational(1, 10)],
+            [sp.Rational(1, 5), sp.Rational(1, 5), sp.Integer(10)],
+        ]
+    )
+    rat_centers = [A_rat[i, i] for i in range(3)]
+    rat_radii = [sum(abs(A_rat[i, j]) for j in range(3) if j != i) for i in range(3)]
+    D_rat = sp.diag(1, 1, 5)
+    A_sim_rat = D_rat.inv() * A_rat * D_rat
+    r3_tight_rat = sum(abs(A_sim_rat[2, j]) for j in range(2))
+    rat_intervals = sp.Poly(A_rat.charpoly(lam).as_expr(), lam).intervals(eps=sp.Rational(1, 1000))
+    gershgorin_certified = (
+        len(rat_intervals) == 3
+        and all(
+            any(c - r <= lo and hi <= c + r for c, r in zip(rat_centers, rat_radii))
+            for (lo, hi), _ in rat_intervals
+        )
+        and sum(1 for (lo, hi), _ in rat_intervals if 10 - r3_tight_rat <= lo and hi <= 10 + r3_tight_rat) == 1
+    )
+
+    # Part 2: Exact symbolic SymPy Weyl check on symmetric A0 + E
     A0 = sp.Matrix([[5, 1], [1, 2]])
     E = sp.Matrix([[sp.Rational(1, 2), -sp.Rational(1, 2)], [-sp.Rational(1, 2), sp.Rational(1, 2)]])
     ev_A0_sym = sorted(A0.eigenvals().keys(), key=lambda z: float(z.evalf()))
@@ -43,6 +69,7 @@ def verify_gershgorin_and_weyl_symbolic() -> dict[str, object]:
         "radii": radii.tolist(),
         "eigs_real": sorted(float(np.real(ev)) for ev in eigs),
         "all_inside": bool(all_inside),
+        "gershgorin_certified_rational": bool(gershgorin_certified),
         "n_in_isolated_disk3": len(in_disk3),
         "r3_before": float(radii[2]),
         "r3_after_diag_sim": r3_tight,
@@ -50,6 +77,10 @@ def verify_gershgorin_and_weyl_symbolic() -> dict[str, object]:
         "weyl_bound": norm_E,
         "weyl_ok": bool(weyl_ok),
     }
+
+
+# Backward-compatible export preserving existing test and notebook imports
+verify_gershgorin_and_weyl_symbolic = verify_gershgorin_numeric_and_weyl_symbolic
 
 
 def pseudospectra_grid_study(n: int = 12, grid_n: int = 80) -> dict[str, object]:
