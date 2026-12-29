@@ -120,10 +120,17 @@ def gnn_laplacian_spectral_clustering_and_oversmoothing(
     L_sym = np.eye(n) - A_tilde
 
     evals, evecs = np.linalg.eigh(L_sym)
-    # Fiedler vector corresponds to 2nd smallest eigenvalue of L_sym
-    fiedler = evecs[:, 1]
-    pred = (fiedler >= 0).astype(int)
-    acc = max(float(np.mean(pred == labels)), float(np.mean((1 - pred) == labels)))
+    lambda_2 = float(evals[1])
+    lambda_n = float(evals[-1])
+    is_connected = bool(lambda_2 > 1e-12)
+
+    # Fiedler vector is only meaningful when the graph is connected (lambda_2 > 0)
+    if is_connected:
+        fiedler = evecs[:, 1]
+        pred = (fiedler >= 0).astype(int)
+        acc = max(float(np.mean(pred == labels)), float(np.mean((1 - pred) == labels)))
+    else:
+        acc = float("nan")
 
     # Initial node features X^(0) in R^{n x 4}
     X = rng.standard_normal((n, 4))
@@ -135,14 +142,14 @@ def gnn_laplacian_spectral_clustering_and_oversmoothing(
         X = A_tilde @ X
 
     # Worst-case nontrivial propagation rate is max(|mu_2|, |mu_n|); lambda_2 governs Fiedler clustering
-    lambda_2 = float(evals[1])
-    lambda_n = float(evals[-1])
     mu_2 = 1.0 - lambda_2
     mu_n = 1.0 - lambda_n
     nontrivial_spectral_radius = max(abs(mu_2), abs(mu_n))
+    energy_ratio_final = float(energies[-1] / energies[0]) if energies[0] > 0.0 else float("nan")
 
     return {
         "n_nodes": n,
+        "is_connected": is_connected,
         "lambda_1_L": float(evals[0]),
         "lambda_2_fiedler": lambda_2,
         "mu_2_propagation": mu_2,
@@ -150,7 +157,7 @@ def gnn_laplacian_spectral_clustering_and_oversmoothing(
         "nontrivial_spectral_radius": nontrivial_spectral_radius,
         "spectral_clustering_acc": acc,
         "energies": energies,
-        "energy_ratio_final": energies[-1] / energies[0],
+        "energy_ratio_final": energy_ratio_final,
     }
 
 
@@ -317,8 +324,11 @@ def krasulina_vs_oja_streaming_pca(
 
 
 def verify_faddeev_leverrier_and_simultaneous_tri() -> dict[str, float]:
-    """Verify exact Faddeev-LeVerrier recursion & simultaneous unitary triangularization."""
-    A = np.array([[4.0, 1.0, -2.0, 0.0], [1.0, 3.0, 0.0, 1.0], [0.0, 2.0, 5.0, -1.0], [1.0, 0.0, 1.0, 2.0]])
+    """Verify Faddeev-LeVerrier recursion against exact integer characteristic coefficients,
+    numerical inverse residual, and simultaneous unitary triangularization.
+    """
+    A_int = [[4, 1, -2, 0], [1, 3, 0, 1], [0, 2, 5, -1], [1, 0, 1, 2]]
+    A = np.array(A_int, dtype=float)
     n = A.shape[0]
     M = np.zeros((n, n), dtype=float)
     coeffs = [1.0]
@@ -327,8 +337,9 @@ def verify_faddeev_leverrier_and_simultaneous_tri() -> dict[str, float]:
         M = A @ M + c * np.eye(n)
         c = -float(np.trace(A @ M)) / k
         coeffs.append(c)
-    poly_exact = np.poly(A)
-    poly_err = float(np.linalg.norm(np.array(coeffs) - poly_exact))
+    exact_coeffs = np.array([int(v) for v in sp.Matrix(A_int).charpoly().all_coeffs()], dtype=float)
+    poly_err = float(np.linalg.norm(np.array(coeffs) - exact_coeffs))
+    poly_float_ref_gap = float(np.linalg.norm(np.array(coeffs) - np.poly(A)))
     A_inv_fl = -M / coeffs[-1]
     inv_err = float(np.linalg.norm(A @ A_inv_fl - np.eye(n)))
 
@@ -347,6 +358,7 @@ def verify_faddeev_leverrier_and_simultaneous_tri() -> dict[str, float]:
     strict_lower_C = float(np.linalg.norm(np.tril(TC, k=-1)))
     return {
         "fl_poly_err": poly_err,
+        "fl_poly_float_ref_gap": poly_float_ref_gap,
         "fl_inv_err": inv_err,
         "commutator_err": comm_err,
         "sim_tri_lower_B": strict_lower_B,

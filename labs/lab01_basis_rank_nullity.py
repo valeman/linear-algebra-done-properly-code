@@ -61,11 +61,19 @@ def adapted_basis_example() -> dict[str, np.ndarray | float]:
 
 
 def verify_fundamental_subspaces(A: np.ndarray, tol: float | None = None) -> dict[str, int | float | bool]:
-    """Compute numerical dimensions and verify orthogonality of the four subspaces (real or complex A)."""
+    """Compute numerical dimensions and verify orthogonality of the four subspaces (real or complex A).
+
+    Uses the working precision of the returned singular values (e.g., binary32 for float32/complex64,
+    binary64 for float64/complex128) for the default rank threshold. Reports both original-matrix
+    null residuals (against A) and truncated rank-r model null residuals (against A_r) separately
+    from the basis dimension-count identity.
+    """
     m, n = A.shape
     U, s, Vh = np.linalg.svd(A, full_matrices=True)
+    eps = float(np.finfo(s.dtype).eps)
+    s0 = float(s[0]) if len(s) > 0 else 1.0
     if tol is None:
-        tol = max(m, n) * np.finfo(float).eps * (s[0] if len(s) > 0 else 1.0)
+        tol = max(m, n) * eps * s0
     r = int(np.sum(s > tol))
 
     col_basis = U[:, :r]
@@ -84,8 +92,30 @@ def verify_fundamental_subspaces(A: np.ndarray, tol: float | None = None) -> dic
         if (r > 0 and m - r > 0)
         else 0.0
     )
+    # Residuals against the original matrix A (can reach O(tol) if tol discards nonzero modes)
     null_residual = (
         float(np.linalg.norm(A @ null_basis, ord=np.inf)) if (n - r > 0) else 0.0
+    )
+    left_null_residual = (
+        float(np.linalg.norm(A.conj().T @ left_null_basis, ord=np.inf)) if (m - r > 0) else 0.0
+    )
+    # Residuals against the chosen rank-r truncated model A_r = U[:, :r] diag(s[:r]) Vh[:r, :]
+    A_r = (col_basis * s[:r]) @ Vh[:r, :] if r > 0 else np.zeros((m, n), dtype=U.dtype)
+    truncated_null_residual = (
+        float(np.linalg.norm(A_r @ null_basis, ord=np.inf)) if (n - r > 0) else 0.0
+    )
+    truncated_left_null_residual = (
+        float(np.linalg.norm(A_r.conj().T @ left_null_basis, ord=np.inf)) if (m - r > 0) else 0.0
+    )
+    dim_identity = (
+        (row_basis.shape[1] + null_basis.shape[1] == n)
+        and (col_basis.shape[1] + left_null_basis.shape[1] == m)
+    )
+    residual_thresh = 100.0 * max(m, n) * eps * max(s0, 1.0)
+    rank_nullity_holds = (
+        dim_identity
+        and (null_residual <= residual_thresh)
+        and (left_null_residual <= residual_thresh)
     )
 
     return {
@@ -94,10 +124,14 @@ def verify_fundamental_subspaces(A: np.ndarray, tol: float | None = None) -> dic
         "rank": r,
         "nullity": n - r,
         "left_nullity": m - r,
-        "rank_nullity_holds": (r + (n - r) == n) and (r + (m - r) == m),
+        "dimension_identity_holds": dim_identity,
+        "rank_nullity_holds": rank_nullity_holds,
         "orth_domain_err": orth_domain,
         "orth_codomain_err": orth_codomain,
         "null_residual": null_residual,
+        "left_null_residual": left_null_residual,
+        "truncated_null_residual": truncated_null_residual,
+        "truncated_left_null_residual": truncated_left_null_residual,
     }
 
 
@@ -155,12 +189,14 @@ def numerical_rank_perturbation_study(
 def transformer_attention_head_rank_study(
     d_model: int = 128, d_head: int = 16, n_heads: int = 8, seed: int = 7
 ) -> dict[str, int | float | bool]:
-    """Verify the low-rank attention bottleneck rank(W_Q W_K^T) <= d_head and multi-head union.
+    """Verify the low-rank attention bottleneck rank(W_Q W_K^T) <= d_head and multi-head sum rank.
 
     In a Transformer layer with embedding dimension d_model and head dimension d_head << d_model,
     each attention head computes a bilinear scoring operator W_Q W_K^T in R^{d_model x d_model}
     whose rank is strictly capped at d_head by Sylvester's rank inequality. Summing across
-    h = d_model / d_head heads restores full representation capacity.
+    h = d_model / d_head heads with generically independent query and key projections can attain
+    full aggregate rank d_model (whereas aligned query or key subspaces can still collapse the sum
+    to lower rank). The sequence-length logit-matrix bottleneck check evaluates a fresh single head.
     """
     rng = np.random.default_rng(seed)
     single_head_ranks: list[int] = []

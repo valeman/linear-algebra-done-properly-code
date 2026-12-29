@@ -44,9 +44,13 @@ def verify_regular_and_singular_pencils_symbolic() -> dict[str, object]:
 
 def qz_generalized_eigen_vs_naive_inversion(eps: float = 1e-12) -> dict[str, object]:
     """Compare Moler-Stewart QZ generalized Schur decomposition against naive B^{-1} A
-    on a near-singular pencil A - lambda B (where one eigenvalue approaches infinity).
+    on a near-singular regular pencil A - lambda B with fixed roots {2, 5} and a diverging
+    branch 1 / eps (finite for every eps > 0, diverging to infinity as eps -> 0).
+
+    Note: err_fin_qz and err_fin_naive report the maximum absolute error on the fixed
+    target pair {2.0, 5.0} (not the unmeasured diverging branch 1 / eps).
     """
-    # Exact eigenvalues: lambda_1 = 2.0, lambda_2 = 5.0, lambda_3 = 1 / eps (goes to infinity!)
+    # Exact eigenvalues: fixed pair {2.0, 5.0} plus diverging branch 1 / eps.
     Q_l, _ = np.linalg.qr(np.array([[1.0, 2.0, -1.0], [0.0, 1.0, 3.0], [2.0, -1.0, 1.0]]))
     Q_r, _ = np.linalg.qr(np.array([[2.0, -1.0, 0.0], [1.0, 3.0, -1.0], [0.0, 1.0, 2.0]]))
     S_true = np.diag([2.0, 5.0, 1.0])
@@ -60,8 +64,9 @@ def qz_generalized_eigen_vs_naive_inversion(eps: float = 1e-12) -> dict[str, obj
     beta = np.diag(T_qz)
     qz_recon_A = float(np.linalg.norm(Q @ S_qz @ Z.T - A, 2) / np.linalg.norm(A, 2))
     qz_recon_B = float(np.linalg.norm(Q @ T_qz @ Z.T - B, 2) / np.linalg.norm(B, 2))
-    # Match the two intended finite eigenvalues {2.0, 5.0} explicitly (works for any eps,
-    # including eps >= 1/5 where 1/eps <= 5 would otherwise be mistaken for a finite target).
+    # Match the two fixed target eigenvalues {2.0, 5.0} explicitly (works for any eps > 0,
+    # including eps >= 1/5 where the diverging branch 1/eps <= 5 would otherwise be confused
+    # with the fixed pair).
     def _match_targets(vals: np.ndarray, targets: tuple[float, float] = (2.0, 5.0)) -> float:
         best_cost = np.inf
         best_err = np.inf
@@ -83,7 +88,7 @@ def qz_generalized_eigen_vs_naive_inversion(eps: float = 1e-12) -> dict[str, obj
     ratios = np.array([a / b if abs(b) > 0 else np.inf for a, b in zip(alpha, beta)])
     err_fin_qz = _match_targets(ratios)
 
-    # 2) Naive B^{-1} A (fails catastrophically as eps -> 0 due to ||B^{-1}|| ~ 1/eps)
+    # 2) Naive B^{-1} A (can lose accuracy catastrophically as eps -> 0 due to ||B^{-1}|| ~ 1/eps)
     M_naive = sla.solve(B, A)
     eigs_naive = np.real(np.linalg.eigvals(M_naive))
     err_fin_naive = _match_targets(eigs_naive)

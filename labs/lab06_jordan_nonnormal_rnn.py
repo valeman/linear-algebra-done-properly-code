@@ -207,10 +207,11 @@ def constructive_jordan_weyr_and_kreiss_polyak(
         Ak_mat = lam * np.eye(k)
         for i in range(k - 1):
             Ak_mat[i, i + 1] = gamma
-        # Exact peak over t = 0..60
+        # Peak over t = 0..60 (61 samples); for t >= 60 each binomial term in ||A^t||_2
+        # has consecutive ratio <= lam * 61 / (61 - (k-1)) < 0.90 and triangle sum <= 88.9 < peak_norm
         cur = np.eye(k)
         peak_norm = 1.0
-        for _ in range(60):
+        for _ in range(61):
             peak_norm = max(peak_norm, float(np.linalg.norm(cur, 2)))
             cur = cur @ Ak_mat
         if k == 1:

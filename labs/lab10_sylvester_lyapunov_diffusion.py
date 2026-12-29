@@ -181,7 +181,9 @@ def lqr_riccati_and_balanced_truncation_study() -> dict[str, object]:
     B_bal = T_inv @ B_s
     C_bal = C_s @ T
 
-    freqs = np.geomspace(1e-2, 1e2, 200)
+    # Include DC (omega = 0), where positive-residue relaxation SSMs attain their true H_inf peak,
+    # alongside the 200-point logarithmic grid on [1e-2, 1e2].
+    freqs = np.concatenate(([0.0], np.geomspace(1e-2, 1e2, 200)))
     G_full_c = np.array([(C_s @ sla.solve(1j * w * np.eye(n_ssm) - A_s, B_s))[0, 0] for w in freqs])
     for r in [1, 2, 3, 4, 5, 6]:
         Ar, Br, Cr = A_bal[:r, :r], B_bal[:r, :], C_bal[:, :r]
@@ -215,4 +217,4 @@ if __name__ == "__main__":
     lqr = lqr_riccati_and_balanced_truncation_study()
     print(f"LQR CARE: open={lqr['open_loop_max_re']:+.3f} -> closed={lqr['closed_loop_max_re']:+.3f}, res={lqr['care_res']:.2e}")
     for row in lqr["trunc_rows"]:
-        print(f"BalTrunc r={int(row['r'])} | Hinf_err={row['hinf_err']:.2e} <= bound={row['glover_bound']:.2e}")
+        print(f"BalTrunc r={int(row['r'])} | Sampled max (incl. DC)={row['hinf_err']:.2e} <= bound={row['glover_bound']:.2e}")

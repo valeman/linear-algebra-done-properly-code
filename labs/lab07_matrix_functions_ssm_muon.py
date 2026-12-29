@@ -11,24 +11,32 @@ import sympy as sp
 
 
 def verify_defective_overshoot_symbolic_and_numeric(alpha: float = 11.0) -> dict[str, float | bool]:
-    """Verify exact Lagrange-Sylvester e^{At} and transient overshoot (>4x).
+    """Verify exact Lagrange-Sylvester e^{At} and interior local peak on (0, inf).
 
     For A = [[-1, alpha], [0, -1]] (strictly Hurwitz stable: lambda_1 = lambda_2 = -1 < 0),
     Lagrange-Sylvester interpolation gives the exact closed form:
         e^{At} = e^{-t} [[1, alpha * t], [0, 1]].
     Starting from unit state x(0) = [0, 1]^T, ||x(t)||_2 = e^{-t} sqrt(1 + alpha^2 t^2)
-    attains its global maximum at t* = (1 + sqrt(1 - 4/alpha^2)) / 2 (for alpha > 2).
+    attains a unique interior local maximum on (0, inf) at
+        t* = (1 + sqrt(1 - 4/alpha^2)) / 2   (requires alpha > 2).
+    Strict global overshoot above ||x(0)||_2 = 1 occurs iff alpha > alpha_c (~2.4853);
+    for 2 < alpha <= alpha_c, the global maximum on [0, inf) remains at the boundary t = 0.
     """
+    if alpha <= 2.0:
+        raise ValueError(f"alpha must satisfy alpha > 2 for an interior local maximum (got {alpha})")
     t = sp.Symbol("t", nonnegative=True, real=True)
-    a_sym = sp.Integer(int(alpha))
+    a_sym = sp.nsimplify(alpha, rational=True)
     A_sym = sp.Matrix([[-1, a_sym], [0, -1]])
     exp_sym = sp.exp(A_sym * t)
     exp_ls = sp.exp(-t) * sp.Matrix([[1, a_sym * t], [0, 1]])
     sym_match = sp.simplify(exp_sym - exp_ls) == sp.zeros(2)
 
-    # Exact peak time t* and peak norm
+    # Exact interior local maximum t* on (0, inf) and boundary comparison against ||x(0)||_2 = 1
     t_star = 0.5 * (1.0 + np.sqrt(1.0 - 4.0 / (alpha**2)))
     peak_analytic = float(np.exp(-t_star) * np.sqrt(1.0 + (alpha * t_star) ** 2))
+    is_global_overshoot = bool(peak_analytic > 1.0)
+    global_max_t = float(t_star) if is_global_overshoot else 0.0
+    global_max_norm = peak_analytic if is_global_overshoot else 1.0
 
     # Numerical check against scipy.linalg.expm (Padé scaling & squaring)
     A_num = np.array([[-1.0, alpha], [0.0, -1.0]])
@@ -43,6 +51,9 @@ def verify_defective_overshoot_symbolic_and_numeric(alpha: float = 11.0) -> dict
         "t_star": float(t_star),
         "peak_analytic": peak_analytic,
         "peak_numeric": peak_num,
+        "is_global_overshoot": is_global_overshoot,
+        "global_max_t": global_max_t,
+        "global_max_norm": global_max_norm,
         "expm_err": expm_err,
     }
 
@@ -76,32 +87,50 @@ def ssm_discretization_benchmark(
     x_exact = E_T @ x0 + np.linalg.solve(A, (E_T - np.eye(4)) @ (B * u_const))
     norm_exact = float(np.linalg.norm(x_exact, 2))
 
+    if horizon <= 0.0:
+        raise ValueError(f"horizon must be positive (got {horizon})")
     I4 = np.eye(4)
     rows: list[dict[str, float]] = []
     for dt in dt_values:
-        n_steps = int(round(horizon / dt))
+        if dt <= 0.0:
+            raise ValueError(f"dt must be positive (got {dt})")
+        n_full = int(np.floor(horizon / dt + 1e-12))
+        rem = float(horizon - n_full * dt)
+        if rem <= 1e-12 * max(1.0, horizon):
+            rem = 0.0
 
         # 1. Zero-Order Hold (exact for piecewise-constant input)
         A_zoh = la.expm(A * dt)
         B_zoh = np.linalg.solve(A, (A_zoh - I4) @ B)
         x_z = x0.copy()
-        for _ in range(n_steps):
+        for _ in range(n_full):
             x_z = A_zoh @ x_z + B_zoh * u_const
+        if rem > 0.0:
+            A_zoh_rem = la.expm(A * rem)
+            B_zoh_rem = np.linalg.solve(A, (A_zoh_rem - I4) @ B)
+            x_z = A_zoh_rem @ x_z + B_zoh_rem * u_const
 
         # 2. Bilinear / Tustin transform (used in S4)
         M_left = I4 - 0.5 * dt * A
         A_bil = np.linalg.solve(M_left, I4 + 0.5 * dt * A)
         B_bil = np.linalg.solve(M_left, dt * B)
         x_b = x0.copy()
-        for _ in range(n_steps):
+        for _ in range(n_full):
             x_b = A_bil @ x_b + B_bil * u_const
+        if rem > 0.0:
+            M_left_rem = I4 - 0.5 * rem * A
+            A_bil_rem = np.linalg.solve(M_left_rem, I4 + 0.5 * rem * A)
+            B_bil_rem = np.linalg.solve(M_left_rem, rem * B)
+            x_b = A_bil_rem @ x_b + B_bil_rem * u_const
 
         # 3. Explicit Euler
         A_eu = I4 + dt * A
         B_eu = dt * B
         x_e = x0.copy()
-        for _ in range(n_steps):
+        for _ in range(n_full):
             x_e = A_eu @ x_e + B_eu * u_const
+        if rem > 0.0:
+            x_e = (I4 + rem * A) @ x_e + (rem * B) * u_const
 
         rows.append(
             {
@@ -132,14 +161,15 @@ def newton_schulz_polar_and_inv_sqrt(n: int = 16, n_iter: int = 15, seed: int = 
     U_polar_exact = U_g @ V_g.T
 
     # Strictly SVD-free O(n^2) Frobenius scaling: ||X_0||_2 <= ||X_0||_F = 1 < sqrt(3)
+    # Record k = 0 (initial state), then append after each update (k = 1, ..., n_iter).
     X = G / np.linalg.norm(G, "fro")
     I_n = np.eye(n)
-    polar_orth_errs: list[float] = []
-    polar_exact_errs: list[float] = []
+    polar_orth_errs: list[float] = [float(np.linalg.norm(X.T @ X - I_n, 2))]
+    polar_exact_errs: list[float] = [float(np.linalg.norm(X - U_polar_exact, 2))]
     for _ in range(n_iter):
+        X = 0.5 * X @ (3.0 * I_n - X.T @ X)
         polar_orth_errs.append(float(np.linalg.norm(X.T @ X - I_n, 2)))
         polar_exact_errs.append(float(np.linalg.norm(X - U_polar_exact, 2)))
-        X = 0.5 * X @ (3.0 * I_n - X.T @ X)
 
     # Coupled Newton-Schulz for SPD matrix inverse square root A^{-1/2} (strictly SVD-free)
     Q, _ = np.linalg.qr(rng.standard_normal((n, n)))
@@ -151,15 +181,17 @@ def newton_schulz_polar_and_inv_sqrt(n: int = 16, n_iter: int = 15, seed: int = 
     scale = float(np.linalg.norm(A, "fro"))
     Y = A / scale
     Z = I_n.copy()
-    inv_sqrt_errs: list[float] = []
+    inv_sqrt_errs: list[float] = [
+        float(np.linalg.norm(Z / np.sqrt(scale) - A_inv_sqrt_exact, 2) / np.linalg.norm(A_inv_sqrt_exact, 2))
+    ]
     for _ in range(n_iter):
+        T = 0.5 * (3.0 * I_n - Z @ Y)
+        Y = Y @ T
+        Z = T @ Z
         Z_unscaled = Z / np.sqrt(scale)
         inv_sqrt_errs.append(
             float(np.linalg.norm(Z_unscaled - A_inv_sqrt_exact, 2) / np.linalg.norm(A_inv_sqrt_exact, 2))
         )
-        T = 0.5 * (3.0 * I_n - Z @ Y)
-        Y = Y @ T
-        Z = T @ Z
 
     return {
         "polar_orth_errs": polar_orth_errs,

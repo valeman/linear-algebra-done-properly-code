@@ -28,14 +28,15 @@ def verify_gershgorin_and_weyl_symbolic() -> dict[str, object]:
     A_sim = np.diag([1.0, 1.0, 0.2]) @ A @ D
     r3_tight = float(np.sum(np.abs(A_sim[2])) - abs(A_sim[2, 2]))
 
-    # Exact SymPy Weyl check on symmetric A0 + E
+    # Exact SymPy Weyl check on symmetric A0 + E (symbolic comparison + float summary)
     A0 = sp.Matrix([[5, 1], [1, 2]])
     E = sp.Matrix([[sp.Rational(1, 2), -sp.Rational(1, 2)], [-sp.Rational(1, 2), sp.Rational(1, 2)]])
-    ev_A0 = sorted(float(k) for k in A0.eigenvals().keys())
-    ev_sum = sorted(float(k) for k in (A0 + E).eigenvals().keys())
-    norm_E = max(abs(float(k)) for k in E.eigenvals().keys())
-    max_shift = max(abs(b - a) for a, b in zip(ev_A0, ev_sum))
-    weyl_ok = max_shift <= norm_E + 1e-12
+    ev_A0_sym = sorted(A0.eigenvals().keys(), key=lambda z: float(z.evalf()))
+    ev_sum_sym = sorted((A0 + E).eigenvals().keys(), key=lambda z: float(z.evalf()))
+    norm_E_sym = max(sp.Abs(k) for k in E.eigenvals().keys())
+    weyl_ok = all(bool(sp.Le(sp.Abs(b - a), norm_E_sym)) for a, b in zip(ev_A0_sym, ev_sum_sym))
+    norm_E = float(norm_E_sym.evalf())
+    max_shift = max(abs(float(b.evalf()) - float(a.evalf())) for a, b in zip(ev_A0_sym, ev_sum_sym))
 
     return {
         "centers": centers.tolist(),

@@ -70,8 +70,9 @@ def tensor_train_compression_study(seed: int = 42) -> dict[str, object]:
 
 
 def circulant_fft_benchmark(seed: int = 11) -> dict[str, object]:
-    """Verify exact diagonalization of a circulant matrix by the unitary DFT (C = F^H diag(Fc) F)
-    and benchmark O(n log n) FFT matvec against dense O(n^2) matvec with warmups + median timing.
+    """Verify exact diagonalization of a circulant matrix by the unitary DFT
+    (C = F^H diag(sqrt(N) F c) F = F^H diag(FFT(c)) F) and benchmark O(n log n)
+    FFT matvec against dense O(n^2) matvec with warmups + median timing.
     """
     rng = np.random.default_rng(seed)
     # Exact algebraic parity check at n = 64
@@ -120,8 +121,10 @@ def circulant_fft_benchmark(seed: int = 11) -> dict[str, object]:
 def flashattention_tiled_online_softmax(
     Q: np.ndarray, K: np.ndarray, V: np.ndarray, block_size: int = 32
 ) -> np.ndarray:
-    """IO-aware block-tiled FlashAttention forward pass using exact online softmax rescaling,
-    never materializing the full N x N attention score matrix in memory.
+    """IO-aware block-tiled FlashAttention forward pass using exact real-arithmetic online
+    softmax rescaling, never materializing the full N x N attention score matrix in memory.
+    (In floating point, changing summation order across tiles can differ when numerator terms
+    experience severe cancellation.)
     """
     N, d = Q.shape
     scale = 1.0 / np.sqrt(d)

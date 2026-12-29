@@ -42,8 +42,10 @@ def modified_gram_schmidt(A: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def householder_qr(A: np.ndarray, positive_diag: bool = True) -> tuple[np.ndarray, np.ndarray]:
     """Scale-safe Householder reflection reduced QR factorization (backward stable in float64).
 
-    Normalizing each active column by its max-entry scale avoids intermediate norm overflow
-    or underflow on extreme-magnitude inputs (e.g., 1e200 or 1e-200). When positive_diag=True
+    Normalizing each active column by its max-entry scale and scaling each column of the trailing
+    submatrix during the reflector update avoids intermediate norm and doubled outer-product
+    overflow or underflow on extreme-magnitude inputs (e.g., 1e-200, 1e200, or [1e308]), provided
+    the final reflected column norms remain representable in float64. When positive_diag=True
     (default), enforces R[k, k] >= 0 via diagonal sign flip (Mezzadri normalization), yielding
     the unique reduced QR factorization when A has full column rank (for m > n, full m x m
     orthogonal completions Q remain non-unique on the orthogonal complement of col(A)).
@@ -62,7 +64,13 @@ def householder_qr(A: np.ndarray, positive_diag: bool = True) -> tuple[np.ndarra
         v = x_scaled.copy()
         v[0] += sign * norm_x
         v /= np.linalg.norm(v)
-        R[k:, k:] -= 2.0 * np.outer(v, v @ R[k:, k:])
+        # Scale each trailing column independently so 2 * v (v^T R_sub) cannot overflow near float_max
+        sub = R[k:, k:]
+        col_scales = np.max(np.abs(sub), axis=0)
+        safe_scales = np.where(col_scales > 0.0, col_scales, 1.0)
+        sub_scaled = sub / safe_scales[None, :]
+        sub_scaled -= 2.0 * np.outer(v, v @ sub_scaled)
+        R[k:, k:] = sub_scaled * safe_scales[None, :]
         R[k + 1 :, k] = 0.0
         Q[:, k:] -= 2.0 * np.outer(Q[:, k:] @ v, v)
     Q_red, R_red = Q[:, :n], R[:n, :n]
@@ -201,7 +209,7 @@ def double_descent_minimum_norm_study(
     w_star = np.zeros(p_max)
     w_star[:6] = np.array([1.2, -0.9, 0.7, -0.5, 0.4, -0.3])
 
-    acc_pinv = {p: 0.0 for p in p_values}
+    vals_pinv: dict[int, list[float]] = {p: [] for p in p_values}
     acc_ridge = {p: 0.0 for p in p_values}
     acc_smin = {p: 0.0 for p in p_values}
     acc_cond = {p: 0.0 for p in p_values}
@@ -221,7 +229,7 @@ def double_descent_minimum_norm_study(
             U_s, s_s, Vt_s = np.linalg.svd(X_tr, full_matrices=False)
             w_ridge = Vt_s.T @ ((s_s / (s_s**2 + lam)) * (U_s.T @ y_tr))
 
-            acc_pinv[p] += float(np.mean((X_te @ w_pinv - y_te_clean) ** 2))
+            vals_pinv[p].append(float(np.mean((X_te @ w_pinv - y_te_clean) ** 2)))
             acc_ridge[p] += float(np.mean((X_te @ w_ridge - y_te_clean) ** 2))
             s = np.linalg.svd(X_tr, compute_uv=False)
             s_min = float(s[-1])
@@ -233,7 +241,8 @@ def double_descent_minimum_norm_study(
         rows.append(
             {
                 "p": float(p),
-                "mse_pinv": acc_pinv[p] / n_trials,
+                "mse_pinv": float(np.mean(vals_pinv[p])),
+                "mse_pinv_median": float(np.median(vals_pinv[p])),
                 "mse_ridge": acc_ridge[p] / n_trials,
                 "sigma_min": acc_smin[p] / n_trials,
                 "cond": acc_cond[p] / n_trials,

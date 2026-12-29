@@ -198,8 +198,11 @@ def verify_hankel_svd_ho_kalman_bridge() -> dict[str, object]:
 
     For G(s) = (1/(s+1)) [[1, 1], [1, 1]] + (1/(s+2)) [[0, 0], [0, 1]],
     the exact 2-state realization has A = diag(-1, -2), B = [[1, 1], [0, 1]], C = [[1, 0], [1, 1]].
-    Discretizing at dt = 0.25 produces Markov parameters H_k = C A_d^{k-1} B_d; the block
-    Hankel matrix has exact numerical rank 2 = McMillan degree (sigma_3 / sigma_1 < 1e-15).
+    Discretizing at dt = 0.25 produces zero-based Markov parameters H_k = C_d A_d^k B_d
+    (k = 0, 1, ..., 2L - 1); the L x L block Hankel matrix has exact numerical rank
+    2 = McMillan degree (sigma_3 / sigma_1 < 1e-15). On exact data at the true order r = 2,
+    the realized dynamics are finite-horizon balanced (W_c^{(L)} = W_o^{(L)}); on noisy data,
+    the extracted triple is an estimated realization whose L-step Gramians need not agree.
     """
     import numpy as np
 
@@ -208,8 +211,8 @@ def verify_hankel_svd_ho_kalman_bridge() -> dict[str, object]:
     B_d = np.array([[1.0 - np.exp(-dt), 1.0 - np.exp(-dt)], [0.0, 0.5 * (1.0 - np.exp(-2.0 * dt))]])
     C_d = np.array([[1.0, 0.0], [1.0, 1.0]])
 
-    L = 5  # 5x5 block Hankel -> 10x10 matrix
-    markov = [C_d @ np.linalg.matrix_power(A_d, k) @ B_d for k in range(2 * L + 1)]
+    L = 5  # 5x5 block Hankel -> 10x10 matrix; zero-based shifted array uses H_0 .. H_{2L-1}
+    markov = [C_d @ np.linalg.matrix_power(A_d, k) @ B_d for k in range(2 * L)]
     H = np.zeros((2 * L, 2 * L), dtype=float)
     H_shift = np.zeros((2 * L, 2 * L), dtype=float)
     for i in range(L):
@@ -218,7 +221,8 @@ def verify_hankel_svd_ho_kalman_bridge() -> dict[str, object]:
             H_shift[2 * i : 2 * i + 2, 2 * j : 2 * j + 2] = markov[i + j + 1]
     U_h, sigmas, Vt_h = np.linalg.svd(H, full_matrices=False)
 
-    # Full Ho-Kalman / Kung balanced realization extraction (A_hat, B_hat, C_hat) of order r = 2
+    # Full Ho-Kalman / Kung realization extraction (exact finite-horizon balanced on exact
+    # data at the true order; estimated realization on noisy data).
     def ho_kalman_extract(H0: np.ndarray, H1: np.ndarray, r: int = 2) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         U, s_v, Vt = np.linalg.svd(H0, full_matrices=False)
         s_inv_sqrt = 1.0 / np.sqrt(s_v[:r])
@@ -228,13 +232,19 @@ def verify_hankel_svd_ho_kalman_bridge() -> dict[str, object]:
         C_hat = U[:2, :r] * s_sqrt[None, :]
         return A_hat, B_hat, C_hat
 
+    def finite_horizon_balance_err(A_r: np.ndarray, B_r: np.ndarray, C_r: np.ndarray, steps: int) -> float:
+        Wc = sum((np.linalg.matrix_power(A_r, k) @ B_r) @ (np.linalg.matrix_power(A_r, k) @ B_r).T for k in range(steps))
+        Wo = sum((C_r @ np.linalg.matrix_power(A_r, k)).T @ (C_r @ np.linalg.matrix_power(A_r, k)) for k in range(steps))
+        return float(np.linalg.norm(Wc - Wo, 2))
+
     A_hat, B_hat, C_hat = ho_kalman_extract(H, H_shift, r=2)
     clean_markov_err = max(
         float(np.linalg.norm(C_hat @ np.linalg.matrix_power(A_hat, k) @ B_hat - markov[k], 2))
         for k in range(2 * L)
     )
+    clean_balance_err = finite_horizon_balance_err(A_hat, B_hat, C_hat, L)
 
-    # Noisy Ho-Kalman distillation (sigma_noise = 1e-3 on measured Markov parameters)
+    # Noisy Ho-Kalman estimation (sigma_noise = 1e-3 on measured Markov parameters)
     rng = np.random.default_rng(14)
     noisy_markov = [M + 1e-3 * rng.standard_normal(M.shape) for M in markov]
     H_noisy = np.zeros_like(H)
@@ -249,6 +259,7 @@ def verify_hankel_svd_ho_kalman_bridge() -> dict[str, object]:
         float(np.linalg.norm(C_n @ np.linalg.matrix_power(A_n, k) @ B_n - markov[k], 2))
         for k in range(2 * L)
     )
+    noisy_balance_err = finite_horizon_balance_err(A_n, B_n, C_n, L)
 
     # PBH modal controllability check via Smith normal form of [sI - A | B]
     s = sp.Symbol("s")
@@ -272,6 +283,8 @@ def verify_hankel_svd_ho_kalman_bridge() -> dict[str, object]:
         "sigma3_over_sigma1": float(sigmas[2] / sigmas[0]),
         "ho_kalman_clean_err": clean_markov_err,
         "ho_kalman_noisy_err": noisy_markov_err,
+        "ho_kalman_clean_balance_err": clean_balance_err,
+        "ho_kalman_noisy_balance_err": noisy_balance_err,
         "ho_kalman_eigs_clean": sorted(float(np.real(e)) for e in np.linalg.eigvals(A_hat)),
         "ho_kalman_eigs_true": sorted([float(np.exp(-dt)), float(np.exp(-2.0 * dt))]),
         "pbh_controllable_ok": bool(pbh_controllable_ok),

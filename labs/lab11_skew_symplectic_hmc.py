@@ -41,8 +41,12 @@ def verify_cayley_and_symplectic_symbolic() -> dict[str, object]:
 
 
 def cayley_orthogonal_layer_and_rnn_study(d: int = 32, depth: int = 100, seed: int = 5) -> dict[str, object]:
-    """Compare Cayley-parameterized orthogonal layers Q = (I - S)(I + S)^{-1} (exact ||Q||_2 = 1,
-    1-Lipschitz, det Q = +1) against unconstrained recurrent weights across 100 time steps.
+    """Compare Cayley-parameterized orthogonal layers Q = (I - S)(I + S)^{-1} (a sufficient
+    norm-preserving 1-Lipschitz choice with ||Q||_2 = 1, det Q = +1) against an unconstrained
+    non-normal transition matrix across 100 linear recurrent steps.
+
+    Also verifies exact Cayley conditioning cond_2(I + S) = sqrt((1 + sigma_max(S)^2)/(1 + sigma_min(S)^2))
+    on both the d x d layer and extreme 2D nonsingular (cond=1) vs 3D singular skew examples.
     """
     rng = np.random.default_rng(seed)
     A = rng.standard_normal((d, d)) * 0.4
@@ -55,8 +59,14 @@ def cayley_orthogonal_layer_and_rnn_study(d: int = 32, depth: int = 100, seed: i
     det_cay = float(np.linalg.det(Q_cay))
     orth_err_exp = float(np.linalg.norm(Q_exp.T @ Q_exp - I_d, 2))
 
-    # Propagate unit gradient vector backwards through 100 recurrent steps
-    # Compare Cayley orthogonal RNN vs non-normal RNN with rho = 0.96
+    # Exact condition number formula: cond_2(I + S) = sqrt((1 + sigma_max(S)^2)/(1 + sigma_min(S)^2))
+    sv_S = np.linalg.svd(S, compute_uv=False)
+    cond_IpS_formula = float(np.sqrt((1.0 + sv_S[0] ** 2) / (1.0 + sv_S[-1] ** 2)))
+    cond_IpS_numeric = float(np.linalg.cond(I_d + S))
+
+    # Propagate unit gradient vector backwards through 100 linear recurrent steps
+    # (nonlinear recurrent Jacobians also include diagonal activation derivatives).
+    # Compare Cayley orthogonal linear recurrence vs non-normal recurrence with rho = 0.96.
     W_nonnorm = np.triu(rng.standard_normal((d, d)) * 0.25, k=1)
     np.fill_diagonal(W_nonnorm, 0.96)
     g0 = rng.standard_normal(d)
@@ -77,6 +87,8 @@ def cayley_orthogonal_layer_and_rnn_study(d: int = 32, depth: int = 100, seed: i
         "orth_err_cay": orth_err_cay,
         "det_cay": det_cay,
         "orth_err_exp": orth_err_exp,
+        "cond_IpS_formula": cond_IpS_formula,
+        "cond_IpS_numeric": cond_IpS_numeric,
         "norms_cay": norms_cay,
         "norms_nonnorm": norms_nn,
         "cay_final_err": abs(norms_cay[-1] - 1.0),

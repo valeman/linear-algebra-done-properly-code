@@ -145,7 +145,9 @@ def growth_factor_benchmark(sizes: list[int] | None = None, seed: int = 7) -> li
 
 
 def verify_schur_complement_symbolic() -> dict[str, bool]:
-    """Symbolically verify det(M) = det(A) det(D - C A^{-1} B) and Banachiewicz block inverse."""
+    """Exact rational check of det(M) = det(A) det(D - C A^{-1} B) and Banachiewicz block inverse
+    on a fixed 4x4 block example (see Chapter 2 text for the general proof).
+    """
     A = sp.Matrix([[2, 1], [1, 3]])
     B = sp.Matrix([[1, -1], [2, 0]])
     C = sp.Matrix([[0, 2], [-1, 1]])
@@ -169,7 +171,8 @@ def verify_schur_complement_symbolic() -> dict[str, bool]:
 
 
 def verify_sylvester_bordered_minors_symbolic() -> dict[str, object]:
-    """Verify Sylvester's determinant identity for bordered minors.
+    """Exact rational check of Sylvester's bordered-minors determinant identity on a fixed 5x5 example
+    (see Chapter 2 text for the general proof).
 
     For A in Q^{n x n} with nonsingular leading p x p minor Delta_p = det(A_{11}),
     let b_{ij} = det(bordered (p+1)x(p+1) submatrix using rows 1..p, p+i and cols 1..p, p+j)
