@@ -209,9 +209,9 @@ def verify_polar_identity(
     rtol: float = 1e-7,
     require_full_rank: bool = True,
     rank_tol: float | None = None,
-) -> dict[str, float | int | bool]:
-    """Verify defining polar identities, symmetric-factor positivity, and rank-support
-    convergence for U = polar(G) with zero SVD calls.
+) -> dict[str, float | int | bool | str]:
+    """Verify defining polar identities, symmetric-factor positivity, active-subspace
+    projector agreement, and rank-support convergence for U = polar(G) with zero SVD calls.
 
     Checks (in safely pre-scaled coordinates G_s = G / ||G||_F, using the smaller
     k x k Gram matrix where k = min(m, n)):
@@ -219,11 +219,14 @@ def verify_polar_identity(
       - Partial isometry identity:    ||U U^T U - U||_F / max(||U||_F, 1)
       - Polar factor symmetry:        ||H - H^T||_F / max(||H||_F, 1) where H = U^T G_s (m >= n) or G_s U^T (m < n)
       - Reconstruction identity:      ||U H - G_s||_F / ||G_s||_F (m >= n) or ||H U - G_s||_F / ||G_s||_F (m < n)
-      - Genuine positivity of H_sym:  minimum eigenvalue of 0.5 (H + H^T) strictly above
-        numerical uncertainty (full rank) or >= -uncertainty (partial polar)
-      - Rank/support agreement:       numerical rank of G_s above rank_tol * sigma_1(G_s)
-        (computed via thin QR + 2k x 2k Jordan-Wielandt eigvalsh, zero SVD calls) matches
-        the active unit-singular-value support of U and the active eigenvalues of H_sym.
+      - Genuine positivity of H_sym:  rounding-only spectral uncertainty eig_unc_h = 10 k eps max(||H_sym||_F, 1)
+        (never inflated by candidate skew ||H - H^T||_F); every active singular value must be
+        resolvable above 20 * eig_unc_h (otherwise status='inconclusive'), every active eigenvalue
+        of H_sym must be strictly > eig_unc_h and match the corresponding singular value of G_s
+        relatively within max(rtol * s_j, 2 * eig_unc_h).
+      - Rank/support & projector agreement: numerical rank of G_s above rank_tol * sigma_1(G_s)
+        (computed via thin QR + 2k x 2k Jordan-Wielandt eigh, zero SVD calls) matches the active
+        unit-singular-value support and left/right orthogonal support projectors of U.
     """
     G_s, _, _ = _safe_frobenius_prescale(G)
     U_arr = np.asarray(U, dtype=float)
@@ -232,6 +235,7 @@ def verify_polar_identity(
     if G_s.ndim != 2 or U_arr.shape != G_s.shape or not np.all(np.isfinite(U_arr)):
         return {
             "certified": False,
+            "status": "failed",
             "orth_err": float("inf"),
             "partial_isometry_err": float("inf"),
             "symmetry_err": float("inf"),
@@ -241,6 +245,7 @@ def verify_polar_identity(
             "numerical_rank_g": 0,
             "rank_tol": float("nan") if rank_tol is None else float(rank_tol),
             "support_err": float("inf"),
+            "proj_err": float("inf"),
             "h_spec_err": float("inf"),
         }
     m, n = G_s.shape
@@ -254,21 +259,21 @@ def verify_polar_identity(
         partial_isometry_err = float(np.linalg.norm(U_arr @ gram - U_arr, "fro") / u_norm)
         H = U_arr.T @ G_s
         recon_err = float(np.linalg.norm(U_arr @ H - G_s, "fro") / g_norm)
-        _, R_g = np.linalg.qr(G_s, mode="reduced")
+        Q_g, R_g = np.linalg.qr(G_s, mode="reduced")
     else:
         gram = U_arr @ U_arr.T
         orth_err = float(np.linalg.norm(gram - np.eye(m), "fro") / math.sqrt(m))
         partial_isometry_err = float(np.linalg.norm(gram @ U_arr - U_arr, "fro") / u_norm)
         H = G_s @ U_arr.T
         recon_err = float(np.linalg.norm(H @ U_arr - G_s, "fro") / g_norm)
-        _, R_g = np.linalg.qr(G_s.T, mode="reduced")
+        Q_g, R_g = np.linalg.qr(G_s.T, mode="reduced")
 
-    # SVD-free singular values of G_s to full binary64 precision via 2k x 2k Jordan-Wielandt
+    # SVD-free singular values & active subspaces of G_s via 2k x 2k Jordan-Wielandt eigh
     jw = np.zeros((2 * k, 2 * k), dtype=float)
     jw[:k, k:] = R_g
     jw[k:, :k] = R_g.T
-    jw_eigs = np.linalg.eigvalsh(jw)
-    sv_g = np.sort(np.maximum(jw_eigs[k:], 0.0))[::-1]
+    jw_evals, jw_evecs = np.linalg.eigh(jw)
+    sv_g = np.maximum(jw_evals[k:][::-1], 0.0)
     sigma_1 = max(float(sv_g[0]), 1e-300)
     eff_rank_tol = float(max(m, n) * eps) if rank_tol is None else float(rank_tol)
     sv_thresh = eff_rank_tol * sigma_1
@@ -279,7 +284,8 @@ def verify_polar_identity(
     symmetry_err = float(h_asym / h_norm)
     H_sym = 0.5 * (H + H.T)
     h_sym_norm = max(float(np.linalg.norm(H_sym, "fro")), 1.0)
-    eig_unc_h = max(0.5 * h_asym, 10.0 * k * eps * h_sym_norm)
+    # Strictly floating-point rounding uncertainty — never inflated by candidate skew ||H - H^T||_F
+    eig_unc_h = 10.0 * k * eps * h_sym_norm
     eigs_h_asc = np.linalg.eigvalsh(H_sym)
     min_eig_h = float(eigs_h_asc[0])
     eigs_h_desc = eigs_h_asc[::-1]
@@ -297,20 +303,83 @@ def verify_polar_identity(
         active_sv_err = float(np.max(np.abs(sv_u_desc[:r_g] - 1.0))) if r_g > 0 else 0.0
         null_sv_err = float(np.max(sv_u_desc[r_g:])) if r_g < k else 0.0
 
+    resolvable = True
     if r_g > 0:
-        h_spec_diff = np.abs(eigs_h_desc[:r_g] - sv_g[:r_g])
-        h_spec_tol = rtol * sv_g[:r_g] + eig_unc_h
-        h_spec_ok = bool(np.all(h_spec_diff <= h_spec_tol))
-        h_spec_err = float(np.max(h_spec_diff / np.maximum(sv_g[:r_g], sv_thresh)))
+        sv_active = sv_g[:r_g]
+        eigs_h_active = eigs_h_desc[:r_g]
+        if not bool(np.all(sv_active > 20.0 * eig_unc_h)):
+            resolvable = False
+        active_pos_ok = bool(np.all(eigs_h_active > eig_unc_h))
+        h_spec_diff = np.abs(eigs_h_active - sv_active)
+        h_spec_tol = np.maximum(rtol * sv_active, 2.0 * eig_unc_h)
+        h_spec_ok = bool(active_pos_ok and np.all(h_spec_diff <= h_spec_tol))
+        h_spec_err = float(np.max(h_spec_diff / np.maximum(sv_active, sv_thresh)))
+
+        # SVD-free orthogonal support projector agreement ||U U^T - P_left||_F and ||U^T U - P_right||_F
+        if r_g == k:
+            if m >= n:
+                U_active = Q_g
+                proj_right_err = float(np.linalg.norm(gram - np.eye(n), "fro"))
+                _, R_c = np.linalg.qr(np.hstack([U_arr, U_active]), mode="reduced")
+                R_u = R_c[:, :k]
+                R_a = R_c[:, k:]
+                proj_left_err = float(np.linalg.norm(R_u @ R_u.T - R_a @ R_a.T, "fro"))
+            else:
+                V_active = Q_g
+                proj_left_err = float(np.linalg.norm(gram - np.eye(m), "fro"))
+                _, R_c = np.linalg.qr(np.hstack([U_arr.T, V_active]), mode="reduced")
+                R_u = R_c[:, :k]
+                R_a = R_c[:, k:]
+                proj_right_err = float(np.linalg.norm(R_u @ R_u.T - R_a @ R_a.T, "fro"))
+        else:
+            W_act = jw_evecs[:, 2 * k - r_g :][:, ::-1]
+            A_act, _ = np.linalg.qr(math.sqrt(2.0) * W_act[:k, :], mode="reduced")
+            B_act, _ = np.linalg.qr(math.sqrt(2.0) * W_act[k:, :], mode="reduced")
+            if m >= n:
+                U_active = Q_g @ A_act
+                V_active = B_act
+                P_right = V_active @ V_active.T
+                proj_right_err = float(np.linalg.norm(gram - P_right, "fro"))
+                _, R_c = np.linalg.qr(np.hstack([U_arr, U_active]), mode="reduced")
+                R_u = R_c[:, :k]
+                R_a = R_c[:, k:]
+                proj_left_err = float(np.linalg.norm(R_u @ R_u.T - R_a @ R_a.T, "fro"))
+            else:
+                U_active = B_act
+                V_active = Q_g @ A_act
+                P_left = U_active @ U_active.T
+                proj_left_err = float(np.linalg.norm(gram - P_left, "fro"))
+                _, R_c = np.linalg.qr(np.hstack([U_arr.T, V_active]), mode="reduced")
+                R_u = R_c[:, :k]
+                R_a = R_c[:, k:]
+                proj_right_err = float(np.linalg.norm(R_u @ R_u.T - R_a @ R_a.T, "fro"))
+        proj_err = max(proj_left_err, proj_right_err)
     else:
+        resolvable = False
         h_spec_ok = False
         h_spec_err = float("inf")
+        proj_err = float("inf")
 
-    support_err = max(active_sv_err, null_sv_err)
-    support_ok = bool((active_sv_err <= rtol) and (null_sv_err <= rtol) and h_spec_ok)
-    certified = bool(iso_ok and symmetry_err <= rtol and recon_err <= rtol and psd_ok and support_ok)
+    support_err = max(active_sv_err, null_sv_err, proj_err)
+    support_ok = bool(
+        (active_sv_err <= rtol)
+        and (null_sv_err <= rtol)
+        and (proj_err <= rtol)
+        and h_spec_ok
+    )
+    all_checks_ok = bool(iso_ok and symmetry_err <= rtol and recon_err <= rtol and psd_ok and support_ok)
+    if not resolvable:
+        certified = False
+        status = "inconclusive"
+    elif all_checks_ok:
+        certified = True
+        status = "certified"
+    else:
+        certified = False
+        status = "failed"
     return {
         "certified": certified,
+        "status": status,
         "orth_err": orth_err,
         "partial_isometry_err": partial_isometry_err,
         "symmetry_err": symmetry_err,
@@ -320,6 +389,7 @@ def verify_polar_identity(
         "numerical_rank_g": r_g,
         "rank_tol": eff_rank_tol,
         "support_err": support_err,
+        "proj_err": proj_err,
         "h_spec_err": h_spec_err,
     }
 

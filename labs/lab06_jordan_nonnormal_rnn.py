@@ -25,6 +25,7 @@ import sympy as sp
 
 def _dec_norm_pos(val: Decimal) -> tuple[Decimal, int]:
     """Normalize positive Decimal into [1, 10) * 10**exp using the active context rounding."""
+    val = +val
     exp = val.adjusted()
     man = val.scaleb(Decimal(-exp))
     adj = man.adjusted()
@@ -106,8 +107,8 @@ def _jordan_power_tri_ub_dec(k: int, lam: float, gamma: float, t: int) -> Decima
         raise ValueError(f"Expected finite lam and gamma, got lam={lam}, gamma={gamma}.")
     if t == 0:
         return Decimal(1)
-    abs_lam = abs(Decimal.from_float(lam))
-    abs_gamma = abs(Decimal.from_float(gamma))
+    abs_lam = Decimal.from_float(lam).copy_abs()
+    abs_gamma = Decimal.from_float(gamma).copy_abs()
     hi_terms: list[tuple[Decimal, int]] = []
     for j in range(min(k, t + 1)):
         pair = _jordan_term_scaled(t, j, abs_lam, abs_gamma, ROUND_UP)
@@ -143,8 +144,8 @@ def _enclose_jordan_power_2norm(k: int, lam: float, gamma: float, t: int) -> tup
     if t == 0:
         return Decimal(1), Decimal(1)
 
-    abs_lam = abs(Decimal.from_float(lam))
-    abs_gamma = abs(Decimal.from_float(gamma))
+    abs_lam = Decimal.from_float(lam).copy_abs()
+    abs_gamma = Decimal.from_float(gamma).copy_abs()
     term_bounds: list[tuple[int, tuple[Decimal, int], tuple[Decimal, int]]] = []
     for j in range(min(k, t + 1)):
         lo_pair = _jordan_term_scaled(t, j, abs_lam, abs_gamma, ROUND_DOWN)
