@@ -1238,8 +1238,16 @@ def lanczos_tridiag(
     betas = np.zeros(m - 1, dtype=float)
     q_prev = np.zeros_like(q, dtype=float)
 
-    if e_A - e_A_min <= 500:
-        # Fast uniform/normal dynamic-range path: global shift loses zero bits of any entry
+    e_q_span = e_v - e_v_min
+    e_A_span = e_A - e_A_min
+
+    if (
+        e_A_span <= 200
+        and e_q_span <= 200
+        and (2 * e_q_span + e_A_span) <= 200
+        and abs(e_A) <= 300
+    ):
+        # Fast uniform/normal dynamic-range path: active products stay well above subnormal range
         A_n = _ldexp_safe(A_arr, -e_A)
         for j in range(m):
             w = A_n @ q
@@ -1365,6 +1373,25 @@ def lanczos_tridiag(
     return _pack(alphas, betas, "completed")
 
 
+def slq_logdet_quadrature_rule(
+    alpha: np.ndarray, beta: np.ndarray, status: str
+) -> tuple[np.ndarray, np.ndarray]:
+    """Validate Lanczos tridiagonal output and build Golub-Welsch nodes and weights for log."""
+    if status in {"overflow", "nonfinite", "range_loss"} or len(alpha) == 0:
+        raise ValueError(f"Unusable Lanczos result ({status})")
+    if not (np.isfinite(alpha).all() and np.isfinite(beta).all()):
+        raise ValueError("Nonfinite tridiagonal coefficients")
+    if len(alpha) == 1:
+        theta = np.asarray(alpha, dtype=float).copy()
+        weights = np.ones(1, dtype=float)
+    else:
+        theta, S = sla.eigh_tridiagonal(alpha, beta)
+        weights = S[0, :] ** 2
+    if not np.all(np.isfinite(theta) & (theta > 0.0)):
+        raise ValueError("The SPD logarithm requires finite positive nodes")
+    return theta, weights
+
+
 def stochastic_lanczos_quadrature_study(
     n: int = 200, m_lanczos: int = 18, n_probes: int = 32, seed: int = 23
 ) -> dict[str, object]:
@@ -1389,21 +1416,11 @@ def stochastic_lanczos_quadrature_study(
     for _ in range(n_probes):
         v = rng.choice([-1.0, 1.0], size=n)
         al, be, st = lanczos_tridiag(H, v, m_lanczos, return_status=True)
-        k_l = len(al)
-        if k_l == 0:
-            raise ValueError("Lanczos returned zero nodes during SLQ.")
-        if k_l == 1:
-            theta = al.copy()
-            weights = np.ones(1, dtype=float)
-        else:
-            theta, S = sla.eigh_tridiagonal(al, be)
-            weights = S[0, :] ** 2
-        if np.any(theta <= 0.0):
-            raise ValueError("Nonpositive Lanczos Ritz value encountered for SPD log-det.")
+        theta, weights = slq_logdet_quadrature_rule(al, be, st)
         est_probes.append(float(n * np.sum(weights * np.log(theta))))
         all_nodes.append(theta)
         all_weights.append(weights)
-        probe_node_counts.append(k_l)
+        probe_node_counts.append(len(al))
         probe_statuses.append(st)
 
     slq_logdet = float(np.mean(est_probes))
@@ -1451,7 +1468,9 @@ def kahan_sum_fp32(vals: np.ndarray) -> float:
 
 def mixed_precision_dot_and_kahan_study(seed: int = 31) -> dict[str, object]:
     """Compare FP16, BF16-simulated, FP32, Kahan-compensated FP32, and mixed-precision
-    (FP16 inputs + FP32 accumulation) relative dot-product error across N in [64, 16384].
+    (FP16 inputs + FP32 accumulation) relative dot-product error against a float64
+    reference across N in [64, 16384]. Returns raw unfloored relative errors; any
+    positive lower clip for logarithmic axes is applied only at plot time.
     """
     rng = np.random.default_rng(seed)
 
@@ -1494,12 +1513,12 @@ def mixed_precision_dot_and_kahan_study(seed: int = 31) -> dict[str, object]:
         s_mix = float(np.sum(x16.astype(np.float32) * y16.astype(np.float32), dtype=np.float32))
         err_mixed.append(abs(s_mix - exact) / abs(exact))
 
-        # Pure FP32 and Kahan-compensated FP32
+        # Pure FP32 and Kahan-compensated FP32 (raw unfloored relative errors vs float64 reference)
         p32 = x.astype(np.float32) * y.astype(np.float32)
         s32 = float(np.dot(x.astype(np.float32), y.astype(np.float32)))
-        err_fp32.append(max(abs(s32 - exact) / abs(exact), 1e-10))
+        err_fp32.append(abs(s32 - exact) / abs(exact))
         s_kahan = kahan_sum_fp32(p32)
-        err_kahan.append(max(abs(s_kahan - exact) / abs(exact), 1e-10))
+        err_kahan.append(abs(s_kahan - exact) / abs(exact))
 
     return {
         "ns": ns,
