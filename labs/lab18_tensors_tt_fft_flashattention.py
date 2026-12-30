@@ -232,6 +232,83 @@ def flashattention_and_monarch_study(seed: int = 19) -> dict[str, object]:
     }
 
 
+def root_music_frequencies(
+    R: np.ndarray,
+    n_signals: int,
+    coeff_tol: float = 1e-14,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Estimate harmonic frequencies via Root-MUSIC with conjugate-reciprocal root pairing.
+
+    Forms the Hermitian noise-projector polynomial p(z) = sum_{k=-(M-1)}^{M-1} c_k z^{k+M-1}
+    where c_k = trace(P_noise, offset=k). Because p(z) is conjugate-reciprocal (c_{-k} = conj(c_k)),
+    roots outside |z| = 1 occur in conjugate-reciprocal pairs (z, 1/conj(z)) and roots on |z| = 1
+    occur with even multiplicity 2m. Each pair is matched via the symmetric Riemann-sphere
+    chordal distance |z_i * conj(z_j) - 1| / sqrt((1 + |z_i|^2)(1 + |z_j|^2)), selecting one
+    representative per pair (the member with |z| <= 1, giving m representatives for a unit-circle
+    root of multiplicity 2m) before choosing the n_signals representatives closest to |z| = 1.
+    Returns (phases, selected_roots) sorted by ascending distance to the unit circle.
+    """
+    R_arr = np.asarray(R, dtype=complex)
+    M = R_arr.shape[0]
+    if R_arr.shape != (M, M):
+        raise ValueError("Covariance matrix R must be square.")
+    if not (1 <= n_signals < M):
+        raise ValueError("n_signals must satisfy 1 <= n_signals < M.")
+
+    R_herm = 0.5 * (R_arr + R_arr.conj().T)
+    _, evecs = np.linalg.eigh(R_herm)
+    U_noise = evecs[:, : M - n_signals]
+    P_noise = U_noise @ U_noise.conj().T
+
+    coeffs = np.array(
+        [np.trace(P_noise, offset=k) for k in range(M - 1, -M, -1)],
+        dtype=complex,
+    )
+    max_c = float(np.max(np.abs(coeffs)))
+    if max_c == 0.0:
+        raise ValueError("Degenerate zero noise-projector polynomial.")
+    # Symmetrically trim negligible leading and trailing coefficients to preserve reciprocity
+    trim = 0
+    while trim < M - 1 and max(abs(coeffs[trim]), abs(coeffs[-1 - trim])) <= coeff_tol * max_c:
+        trim += 1
+    if trim > 0:
+        coeffs = coeffs[trim : len(coeffs) - trim]
+
+    roots = np.roots(coeffs)
+    if roots.size < 2 * n_signals:
+        raise ValueError("Insufficient polynomial roots for requested n_signals.")
+
+    # Pair all 2d roots into d conjugate-reciprocal pairs using Riemann-sphere chordal distance
+    used = np.zeros(roots.size, dtype=bool)
+    order = np.argsort(np.abs(roots))
+    reps: list[complex] = []
+    for idx in order:
+        if used[idx]:
+            continue
+        used[idx] = True
+        zi = roots[idx]
+        avail = np.flatnonzero(~used)
+        if avail.size == 0:
+            reps.append(complex(zi))
+            break
+        zj = roots[avail]
+        dist = np.abs(zi * np.conj(zj) - 1.0) / np.sqrt(
+            (1.0 + np.abs(zi) ** 2) * (1.0 + np.abs(zj) ** 2)
+        )
+        partner = int(avail[int(np.argmin(dist))])
+        used[partner] = True
+        zp = roots[partner]
+        rep = zi if abs(zi) <= abs(zp) else zp
+        reps.append(complex(rep))
+
+    reps_arr = np.asarray(reps, dtype=complex)
+    chosen_idx = np.argsort(np.abs(1.0 - np.abs(reps_arr)))[:n_signals]
+    selected_roots = reps_arr[chosen_idx]
+    phases = np.angle(selected_roots)
+    phases = np.where(np.isclose(phases, 0.0, atol=1e-15), 0.0, phases)
+    return phases, selected_roots
+
+
 def verify_dpp_exterior_volume_and_tensor_invariance() -> dict[str, float]:
     """Verify L-ensemble DPP partition identity & diversity ratio (exterior volume) and (1,1)-tensor contraction invariance."""
     from itertools import combinations

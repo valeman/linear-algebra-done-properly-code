@@ -168,6 +168,10 @@ def lora_gradient_and_svt_completion_demo(
     t updates (t = 0..249), so lora_final_err / svt_final_err report the step-249 observation
     (matching Figure 5.1); post-250th-update errors are also returned separately.
     """
+    if not (1 <= rank_true <= d):
+        raise ValueError(f"Expected 1 <= rank_true <= d ({d}), got rank_true={rank_true}.")
+    if not (1 <= rank_lora <= d):
+        raise ValueError(f"Expected 1 <= rank_lora <= d ({d}), got rank_lora={rank_lora}.")
     rng = np.random.default_rng(seed)
     U, _ = np.linalg.qr(rng.standard_normal((d, d)))
     V, _ = np.linalg.qr(rng.standard_normal((d, d)))
@@ -197,10 +201,16 @@ def lora_gradient_and_svt_completion_demo(
         A_fac -= lr * gA
     lora_post_250_err = float(np.linalg.norm(scale * (B_fac @ A_fac) - dW, "fro") / dW_norm)
 
-    # 2) Dual SVT completion on a rank-3 matrix with entries observed independently at p = 0.55
+    # 2) Dual SVT completion on a rank-rank_true matrix with entries observed independently at p = 0.55
     U3, _ = np.linalg.qr(rng.standard_normal((d, rank_true)))
     V3, _ = np.linalg.qr(rng.standard_normal((d, rank_true)))
-    M_true = (U3 * np.array([15.0, 10.0, 6.0])) @ V3.T
+    if rank_true == 3:
+        true_sigmas = np.array([15.0, 10.0, 6.0])
+    elif rank_true == 1:
+        true_sigmas = np.array([15.0])
+    else:
+        true_sigmas = np.geomspace(15.0, 6.0, rank_true)
+    M_true = (U3 * true_sigmas) @ V3.T
     M_true_norm = float(np.linalg.norm(M_true, "fro"))
     mask = rng.random((d, d)) < 0.55
     M_obs = M_true * mask

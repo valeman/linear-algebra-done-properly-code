@@ -5,40 +5,229 @@ Companion executable laboratory for Chapter 6 of
 """
 from __future__ import annotations
 
-from decimal import Decimal, localcontext
+from decimal import (
+    Decimal,
+    MAX_EMAX,
+    MIN_EMIN,
+    Overflow,
+    ROUND_DOWN,
+    ROUND_HALF_EVEN,
+    ROUND_UP,
+    Subnormal,
+    Underflow,
+    localcontext,
+)
 import math
 
 import numpy as np
 import sympy as sp
 
 
-def _enclose_jordan_power_2norm(k: int, lam: float, gamma: float, t: int) -> tuple[Decimal, Decimal]:
-    """Return a rigorous (lower_bound, upper_bound) enclosure of ||(lam I_k + gamma N_k)^t||_2
-    in 50-digit Decimal arithmetic via self-certifying Jacobi-Gershgorin residuals on G = (A^t)^T A^t.
-    """
+def _dec_norm_pos(val: Decimal) -> tuple[Decimal, int]:
+    """Normalize positive Decimal into [1, 10) * 10**exp using the active context rounding."""
+    exp = val.adjusted()
+    man = val.scaleb(Decimal(-exp))
+    adj = man.adjusted()
+    if adj != 0:
+        man = man.scaleb(Decimal(-adj))
+        exp += adj
+    return man, exp
+
+
+def _dec_mul_scaled(a: tuple[Decimal, int], b: tuple[Decimal, int]) -> tuple[Decimal, int]:
+    """Multiply two positive normalized (mantissa, exp10) pairs using active context rounding."""
+    man = a[0] * b[0]
+    exp = a[1] + b[1]
+    adj = man.adjusted()
+    if adj != 0:
+        man = man.scaleb(Decimal(-adj))
+        exp += adj
+    return man, exp
+
+
+def _dec_pow_scaled(base_pos: Decimal, n: int) -> tuple[Decimal, int]:
+    """Compute base_pos**n as normalized (mantissa, exp10) without intermediate underflow/overflow."""
+    if n == 0:
+        return Decimal(1), 0
+    b_man, b_exp = _dec_norm_pos(base_pos)
+    r_man, r_exp = Decimal(1), 0
+    e = n
+    while e > 0:
+        if e & 1:
+            r_man, r_exp = _dec_mul_scaled((r_man, r_exp), (b_man, b_exp))
+        e >>= 1
+        if e > 0:
+            b_man, b_exp = _dec_mul_scaled((b_man, b_exp), (b_man, b_exp))
+    return r_man, r_exp
+
+
+def _rescale_decimal_checked(val: Decimal, exp10: int, rounding: str) -> Decimal:
+    """Rescale val * 10**exp10 with overflow/underflow/subnormal traps active."""
+    if val == 0:
+        return Decimal(0)
     with localcontext() as ctx:
-        ctx.prec = 50
-        ld = Decimal.from_float(lam)
-        gd = Decimal.from_float(gamma)
-        M = [[Decimal(0)] * k for _ in range(k)]
-        for j in range(min(k, t + 1)):
-            g_pow = gd**j if j > 0 else Decimal(1)
-            l_pow = ld ** (t - j) if (t - j) > 0 else Decimal(1)
-            val = Decimal(math.comb(t, j)) * g_pow * l_pow
+        ctx.prec = 80
+        ctx.rounding = rounding
+        ctx.traps[Overflow] = True
+        ctx.traps[Underflow] = True
+        ctx.traps[Subnormal] = True
+        target_exp = val.adjusted() + exp10
+        if target_exp - 1000 < ctx.Emin:
+            ctx.Emin = max(MIN_EMIN, target_exp - 1000)
+        if target_exp + 1000 > ctx.Emax:
+            ctx.Emax = min(MAX_EMAX, target_exp + 1000)
+        return val.scaleb(Decimal(exp10))
+
+
+def _jordan_term_scaled(
+    t: int, j: int, abs_lam: Decimal, abs_gamma: Decimal, rounding: str
+) -> tuple[Decimal, int] | None:
+    """Return directed-rounded normalized (mantissa, exp10) for C(t,j)*|gamma|^j*|lam|^(t-j), or None if zero."""
+    if (j > 0 and abs_gamma == 0) or (t - j > 0 and abs_lam == 0):
+        return None
+    comb_dec = Decimal(math.comb(t, j))
+    with localcontext() as ctx:
+        ctx.prec = 80
+        ctx.rounding = rounding
+        ctx.traps[Overflow] = True
+        ctx.traps[Underflow] = True
+        ctx.traps[Subnormal] = True
+        c_pair = _dec_norm_pos(comb_dec)
+        g_pair = _dec_pow_scaled(abs_gamma, j) if j > 0 else (Decimal(1), 0)
+        l_pair = _dec_pow_scaled(abs_lam, t - j) if (t - j) > 0 else (Decimal(1), 0)
+        return _dec_mul_scaled(_dec_mul_scaled(c_pair, g_pair), l_pair)
+
+
+def _jordan_power_tri_ub_dec(k: int, lam: float, gamma: float, t: int) -> Decimal:
+    """Return a certified upward-rounded Decimal upper bound sum_j C(t,j)*|gamma|^j*|lam|^(t-j) >= ||A^t||_2."""
+    if k < 1 or t < 0:
+        raise ValueError(f"Expected k >= 1 and t >= 0, got k={k}, t={t}.")
+    if not (math.isfinite(lam) and math.isfinite(gamma)):
+        raise ValueError(f"Expected finite lam and gamma, got lam={lam}, gamma={gamma}.")
+    if t == 0:
+        return Decimal(1)
+    abs_lam = abs(Decimal.from_float(lam))
+    abs_gamma = abs(Decimal.from_float(gamma))
+    hi_terms: list[tuple[Decimal, int]] = []
+    for j in range(min(k, t + 1)):
+        pair = _jordan_term_scaled(t, j, abs_lam, abs_gamma, ROUND_UP)
+        if pair is not None:
+            hi_terms.append(pair)
+    if not hi_terms:
+        return Decimal(0)
+    max_exp = max(exp for _, exp in hi_terms)
+    with localcontext() as ctx:
+        ctx.prec = 80
+        ctx.rounding = ROUND_UP
+        ctx.traps[Overflow] = True
+        ctx.traps[Underflow] = True
+        ctx.traps[Subnormal] = True
+        total_scaled = Decimal(0)
+        for man, exp in hi_terms:
+            shift = exp - max_exp
+            if shift < -200:
+                total_scaled += Decimal("1e-199")
+            else:
+                total_scaled += man.scaleb(Decimal(shift))
+    return _rescale_decimal_checked(total_scaled, max_exp, ROUND_UP)
+
+
+def _enclose_jordan_power_2norm(k: int, lam: float, gamma: float, t: int) -> tuple[Decimal, Decimal]:
+    """Return a certified (lower_bound, upper_bound) enclosure of ||(lam I_k + gamma N_k)^t||_2
+    in exponent-normalized 80-digit Decimal arithmetic with underflow/overflow traps active.
+    """
+    if k < 1 or t < 0:
+        raise ValueError(f"Expected k >= 1 and t >= 0, got k={k}, t={t}.")
+    if not (math.isfinite(lam) and math.isfinite(gamma)):
+        raise ValueError(f"Expected finite lam and gamma, got lam={lam}, gamma={gamma}.")
+    if t == 0:
+        return Decimal(1), Decimal(1)
+
+    abs_lam = abs(Decimal.from_float(lam))
+    abs_gamma = abs(Decimal.from_float(gamma))
+    term_bounds: list[tuple[int, tuple[Decimal, int], tuple[Decimal, int]]] = []
+    for j in range(min(k, t + 1)):
+        lo_pair = _jordan_term_scaled(t, j, abs_lam, abs_gamma, ROUND_DOWN)
+        if lo_pair is None:
+            continue
+        hi_pair = _jordan_term_scaled(t, j, abs_lam, abs_gamma, ROUND_UP)
+        assert hi_pair is not None
+        term_bounds.append((j, lo_pair, hi_pair))
+
+    if not term_bounds:
+        return Decimal(0), Decimal(0)
+
+    # Exact 1x1 path: ||[lam^t]||_2 = |lam|^t without squaring
+    if k == 1:
+        _, (lo_man, lo_exp), (hi_man, hi_exp) = term_bounds[0]
+        return (
+            _rescale_decimal_checked(lo_man, lo_exp, ROUND_DOWN),
+            _rescale_decimal_checked(hi_man, hi_exp, ROUND_UP),
+        )
+
+    # Normalize matrix entries by 10**scale_exp BEFORE forming G = M^T M so G is O(1)
+    scale_exp = max(hi_exp for _, _, (_, hi_exp) in term_bounds)
+    M_mid = [[Decimal(0)] * k for _ in range(k)]
+    with localcontext() as ctx:
+        ctx.prec = 80
+        ctx.traps[Overflow] = True
+        ctx.traps[Underflow] = True
+        ctx.traps[Subnormal] = True
+
+        delta_m_sq_up = Decimal(0)
+        for j, (lo_man, lo_exp), (hi_man, hi_exp) in term_bounds:
+            neg = ((gamma < 0.0) and (j % 2 == 1)) != ((lam < 0.0) and ((t - j) % 2 == 1))
+            sgn_j = Decimal(-1) if neg else Decimal(1)
+            hi_shift = hi_exp - scale_exp
+            if hi_shift < -200:
+                val_mid = Decimal(0)
+                err_j = Decimal("1e-199")
+            else:
+                ctx.rounding = ROUND_DOWN
+                lo_shift = lo_exp - scale_exp
+                lo_s = lo_man.scaleb(Decimal(lo_shift)) if lo_shift >= -200 else Decimal(0)
+                ctx.rounding = ROUND_UP
+                hi_s = hi_man.scaleb(Decimal(hi_shift))
+                ctx.rounding = ROUND_HALF_EVEN
+                val_mid = (lo_s + hi_s) / Decimal(2)
+                ctx.rounding = ROUND_UP
+                err_j = max(hi_s - val_mid, val_mid - lo_s)
+                if 0 < err_j < Decimal("1e-100"):
+                    err_j = Decimal("1e-100")
             for i in range(k - j):
-                M[i][i + j] = val
-        # Exact symmetric PSD Gram matrix G = M^T M
-        G = [[sum(M[r][i] * M[r][j] for r in range(k)) for j in range(k)] for i in range(k)]
-        g_frob = sum((G[i][j] * G[i][j] for i in range(k) for j in range(k)), Decimal(0)).sqrt()
-        if g_frob == 0:
-            return Decimal(0), Decimal(0)
-        # Copy G for Jacobi diagonalization while accumulating Q
+                M_mid[i][i + j] = sgn_j * val_mid
+            ctx.rounding = ROUND_UP
+            delta_m_sq_up += Decimal(k - j) * err_j * err_j
+
+        ctx.rounding = ROUND_UP
+        delta_m = delta_m_sq_up.sqrt()
+
+        # Form normalized symmetric PSD Gram matrix G = M_mid^T M_mid (O(1) entries)
+        ctx.rounding = ROUND_HALF_EVEN
+        G = [[sum(M_mid[r][i] * M_mid[r][j] for r in range(k)) for j in range(k)] for i in range(k)]
+        ctx.rounding = ROUND_UP
+        g_frob_sq = Decimal(0)
+        for i in range(k):
+            for j in range(k):
+                g_abs = abs(G[i][j])
+                if g_abs == 0:
+                    continue
+                if g_abs < Decimal("1e-100"):
+                    g_abs = Decimal("1e-100")
+                g_frob_sq += g_abs * g_abs
+        g_frob = g_frob_sq.sqrt()
+
+        # Jacobi diagonalization of normalized G while accumulating Q
+        # (disable underflow/subnormal traps only during iterative rotation/matmul cancellation)
+        ctx.traps[Underflow] = False
+        ctx.traps[Subnormal] = False
+        ctx.rounding = ROUND_HALF_EVEN
         H = [row[:] for row in G]
         Q = [[Decimal(1) if i == j else Decimal(0) for j in range(k)] for i in range(k)]
-        for _ in range(14):
+        for _ in range(18):
             for p in range(k):
                 for q in range(p + 1, k):
-                    if abs(H[p][q]) <= Decimal("1e-45") * g_frob:
+                    if abs(H[p][q]) <= Decimal("1e-70") * g_frob:
                         continue
                     tau = (H[q][q] - H[p][p]) / (Decimal(2) * H[p][q])
                     t_rot = (Decimal(1) if tau >= 0 else Decimal(-1)) / (
@@ -59,26 +248,58 @@ def _enclose_jordan_power_2norm(k: int, lam: float, gamma: float, t: int) -> tup
                         qp, qq = Q[r][p], Q[r][q]
                         Q[r][p] = c * qp - s * qq
                         Q[r][q] = s * qp + c * qq
-        # Certify directly against original G: D = Q^T G Q and eta = ||Q^T Q - I||_F
+
+        # Certify directly against normalized G: D = Q^T G Q and eta = ||Q^T Q - I||_F
         GQ = [[sum(G[i][m] * Q[m][j] for m in range(k)) for j in range(k)] for i in range(k)]
         D = [[sum(Q[m][i] * GQ[m][j] for m in range(k)) for j in range(k)] for i in range(k)]
         orth_sq = Decimal(0)
         for i in range(k):
             for j in range(k):
+                ctx.rounding = ROUND_HALF_EVEN
                 e = sum(Q[m][i] * Q[m][j] for m in range(k)) - (Decimal(1) if i == j else Decimal(0))
-                orth_sq += e * e
-        eta = orth_sq.sqrt() + Decimal("1e-40")
+                e_abs = abs(e)
+                if e_abs == 0:
+                    continue
+                if e_abs < Decimal("1e-100"):
+                    e_abs = Decimal("1e-100")
+                ctx.rounding = ROUND_UP
+                orth_sq += e_abs * e_abs
+        ctx.traps[Underflow] = True
+        ctx.traps[Subnormal] = True
+        ctx.rounding = ROUND_UP
+        eta = orth_sq.sqrt() + Decimal("1e-60")
         gersh_max = max(
             abs(D[i][i]) + sum(abs(D[i][j]) for j in range(k) if j != i) for i in range(k)
         )
-        lam_ub = (gersh_max + Decimal("1e-40") * g_frob) / (Decimal(1) - eta)
-        ub_dec = lam_ub.sqrt() * (Decimal(1) + Decimal("1e-40"))
+        frob_cap = g_frob * (Decimal(1) + Decimal("1e-60"))
+        if eta < Decimal("0.5"):
+            lam_ub_gersh = (gersh_max + Decimal("1e-60") * g_frob) / (Decimal(1) - eta)
+            lam_ub = min(lam_ub_gersh, frob_cap)
+        else:
+            lam_ub = frob_cap
+        norm_ub_scaled = lam_ub.sqrt() + delta_m
+
         # Certified lower bound from Rayleigh quotient of best column of Q
         best_col = max(range(k), key=lambda j: D[j][j])
-        col_norm_sq = sum(Q[m][best_col] * Q[m][best_col] for m in range(k))
-        lam_lb = max(Decimal(0), (D[best_col][best_col] - Decimal("1e-40") * g_frob) / (col_norm_sq + Decimal("1e-40")))
-        lb_dec = lam_lb.sqrt() * (Decimal(1) - Decimal("1e-40"))
-        return lb_dec, ub_dec
+        ctx.rounding = ROUND_UP
+        col_norm_sq_up = Decimal(0)
+        for m in range(k):
+            q_abs = abs(Q[m][best_col])
+            if q_abs == 0:
+                continue
+            if q_abs < Decimal("1e-100"):
+                q_abs = Decimal("1e-100")
+            col_norm_sq_up += q_abs * q_abs
+        denom_up = col_norm_sq_up + Decimal("1e-60")
+        ctx.rounding = ROUND_DOWN
+        num_lb = max(Decimal(0), D[best_col][best_col] - Decimal("1e-60") * g_frob)
+        lam_lb = num_lb / denom_up
+        norm_lb_scaled = max(Decimal(0), lam_lb.sqrt() - delta_m)
+
+    return (
+        _rescale_decimal_checked(norm_lb_scaled, scale_exp, ROUND_DOWN),
+        _rescale_decimal_checked(norm_ub_scaled, scale_exp, ROUND_UP),
+    )
 
 
 def _round_decimal_up_to_float(val: Decimal) -> float:
@@ -295,32 +516,23 @@ def constructive_jordan_weyr_and_kreiss_polyak(
     radii = np.concatenate([1.0 + np.geomspace(1e-6, 10.0, 500), np.array([1e4])])
     abs_lam = abs(lam)
     abs_gamma = abs(gamma)
-    eps_f64 = float(np.finfo(float).eps)
     for k in (1, 2, 3, 4):
         Ak_mat = lam * np.eye(k)
         for i in range(k - 1):
             Ak_mat[i, i + 1] = gamma
-        ak_norm2 = float(np.linalg.norm(Ak_mat, 2))
-        ak_normf = float(np.linalg.norm(Ak_mat, "fro"))
-        # Higham gamma_k factor for one k x k floating-point matrix multiplication
-        gamma_k = (k * 0.5 * eps_f64) / (1.0 - k * 0.5 * eps_f64)
         # Dynamically extend the time horizon until every binomial envelope term strictly decreases
-        # and their sum falls below the observed window maximum (tail exclusion).
+        # and their sum falls below the observed window maximum (float search, then Decimal certification).
         cur = np.eye(k)
-        cur_err = 0.0
         window_peak = 1.0
         peak_step = 0
-        step_cheap_ubs: list[float] = []
         tail_excluded = False
         horizon_steps = 0
         tail_bound = float("inf")
         for t in range(max_horizon + 1):
             nrm = float(np.linalg.norm(cur, 2))
-            if nrm > window_peak:
+            if math.isfinite(nrm) and nrm > window_peak:
                 window_peak = nrm
                 peak_step = t
-            # Conservative cheap upper bound on true ||A^t||_2 at step t (power + SVD rounding)
-            step_cheap_ubs.append(nrm * (1.0 + 32.0 * k * eps_f64) + cur_err)
             horizon_steps = t
             if abs_lam < 1.0 and t >= min_horizon and t >= k - 1:
                 max_term_ratio = abs_lam * (t + 1) / (t + 2 - k)
@@ -329,36 +541,35 @@ def constructive_jordan_weyr_and_kreiss_polyak(
                         math.comb(t, j) * (abs_gamma**j) * (abs_lam ** (t - j))
                         for j in range(k)
                     )
-                    if tail_bound < window_peak:
+                    if math.isfinite(tail_bound) and math.isfinite(window_peak) and tail_bound < window_peak:
                         tail_excluded = True
                         break
             if t < max_horizon:
-                cur_frob = float(np.linalg.norm(cur, "fro"))
-                cur_err = cur_err * ak_norm2 + gamma_k * cur_frob * ak_normf
                 cur = cur @ Ak_mat
 
-        # Separate tail exclusion from outward-rounded rigorous numerical enclosure
+        # Separate tail exclusion from outward-rounded Decimal enclosure with certified Decimal filter
         enclosed_upper = float("inf")
         if tail_excluded:
-            # Verify tail exclusion rigorously in 50-digit Decimal and enclose all candidate steps
             with localcontext() as ctx:
-                ctx.prec = 50
+                ctx.prec = 80
+                ctx.rounding = ROUND_UP
+                ctx.traps[Overflow] = True
+                ctx.traps[Underflow] = True
+                ctx.traps[Subnormal] = True
                 ld_abs = abs(Decimal.from_float(lam))
-                gd_abs = abs(Decimal.from_float(gamma))
-                tail_dec = sum(
-                    (
-                        Decimal(math.comb(horizon_steps, j))
-                        * (gd_abs**j if j > 0 else Decimal(1))
-                        * (ld_abs ** (horizon_steps - j) if (horizon_steps - j) > 0 else Decimal(1))
-                        for j in range(k)
-                    ),
-                    Decimal(0),
+                monotone_tail_ok = (
+                    horizon_steps >= k - 1
+                    and ld_abs * Decimal(horizon_steps + 1) < Decimal(horizon_steps + 2 - k)
                 )
+            tail_dec = _jordan_power_tri_ub_dec(k, lam, gamma, horizon_steps)
             peak_lb_dec, peak_ub_dec = _enclose_jordan_power_2norm(k, lam, gamma, peak_step)
-            if tail_dec < peak_lb_dec:
+            if monotone_tail_ok and tail_dec < peak_lb_dec:
                 max_ub_dec = peak_ub_dec
-                for t_cand, cheap_ub in enumerate(step_cheap_ubs):
-                    if t_cand != peak_step and Decimal.from_float(cheap_ub) >= peak_lb_dec:
+                # Certified filter: B_tri_up(t) >= ||A^t||_2 in upward-rounded Decimal arithmetic
+                for t_cand in range(horizon_steps + 1):
+                    if t_cand == peak_step:
+                        continue
+                    if _jordan_power_tri_ub_dec(k, lam, gamma, t_cand) >= peak_lb_dec:
                         _, cand_ub_dec = _enclose_jordan_power_2norm(k, lam, gamma, t_cand)
                         if cand_ub_dec > max_ub_dec:
                             max_ub_dec = cand_ub_dec

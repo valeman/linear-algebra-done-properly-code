@@ -208,27 +208,44 @@ def verify_polar_identity(
     *,
     rtol: float = 1e-7,
     require_full_rank: bool = True,
-) -> dict[str, float | bool]:
-    """Verify defining polar identities for U = polar(G) using strictly SVD-free Frobenius norms.
+    rank_tol: float | None = None,
+) -> dict[str, float | int | bool]:
+    """Verify defining polar identities, symmetric-factor positivity, and rank-support
+    convergence for U = polar(G) with zero SVD calls.
 
-    Checks (in safely pre-scaled coordinates G_s = G / ||G||_F, using the smaller min(m, n) x min(m, n)
-    Gram matrix for wide inputs):
+    Checks (in safely pre-scaled coordinates G_s = G / ||G||_F, using the smaller
+    k x k Gram matrix where k = min(m, n)):
       - Full-rank semi-orthogonality: ||U^T U - I_n||_F / sqrt(n) (m >= n) or ||U U^T - I_m||_F / sqrt(m) (m < n)
       - Partial isometry identity:    ||U U^T U - U||_F / max(||U||_F, 1)
       - Polar factor symmetry:        ||H - H^T||_F / max(||H||_F, 1) where H = U^T G_s (m >= n) or G_s U^T (m < n)
       - Reconstruction identity:      ||U H - G_s||_F / ||G_s||_F (m >= n) or ||H U - G_s||_F / ||G_s||_F (m < n)
+      - Genuine positivity of H_sym:  minimum eigenvalue of 0.5 (H + H^T) strictly above
+        numerical uncertainty (full rank) or >= -uncertainty (partial polar)
+      - Rank/support agreement:       numerical rank of G_s above rank_tol * sigma_1(G_s)
+        (computed via thin QR + 2k x 2k Jordan-Wielandt eigvalsh, zero SVD calls) matches
+        the active unit-singular-value support of U and the active eigenvalues of H_sym.
     """
     G_s, _, _ = _safe_frobenius_prescale(G)
     U_arr = np.asarray(U, dtype=float)
-    if U_arr.shape != G_s.shape or not np.all(np.isfinite(U_arr)):
+    if rank_tol is not None and (not math.isfinite(rank_tol) or rank_tol <= 0.0):
+        raise ValueError(f"rank_tol must be positive and finite (got {rank_tol}).")
+    if G_s.ndim != 2 or U_arr.shape != G_s.shape or not np.all(np.isfinite(U_arr)):
         return {
             "certified": False,
             "orth_err": float("inf"),
             "partial_isometry_err": float("inf"),
             "symmetry_err": float("inf"),
             "recon_err": float("inf"),
+            "min_eig_h": float("-inf"),
+            "eig_uncertainty_h": float("inf"),
+            "numerical_rank_g": 0,
+            "rank_tol": float("nan") if rank_tol is None else float(rank_tol),
+            "support_err": float("inf"),
+            "h_spec_err": float("inf"),
         }
     m, n = G_s.shape
+    k = min(m, n)
+    eps = float(np.finfo(float).eps)
     g_norm = max(float(np.linalg.norm(G_s, "fro")), 1e-300)
     u_norm = max(float(np.linalg.norm(U_arr, "fro")), 1.0)
     if m >= n:
@@ -237,23 +254,73 @@ def verify_polar_identity(
         partial_isometry_err = float(np.linalg.norm(U_arr @ gram - U_arr, "fro") / u_norm)
         H = U_arr.T @ G_s
         recon_err = float(np.linalg.norm(U_arr @ H - G_s, "fro") / g_norm)
+        _, R_g = np.linalg.qr(G_s, mode="reduced")
     else:
         gram = U_arr @ U_arr.T
         orth_err = float(np.linalg.norm(gram - np.eye(m), "fro") / math.sqrt(m))
         partial_isometry_err = float(np.linalg.norm(gram @ U_arr - U_arr, "fro") / u_norm)
         H = G_s @ U_arr.T
         recon_err = float(np.linalg.norm(H @ U_arr - G_s, "fro") / g_norm)
+        _, R_g = np.linalg.qr(G_s.T, mode="reduced")
+
+    # SVD-free singular values of G_s to full binary64 precision via 2k x 2k Jordan-Wielandt
+    jw = np.zeros((2 * k, 2 * k), dtype=float)
+    jw[:k, k:] = R_g
+    jw[k:, :k] = R_g.T
+    jw_eigs = np.linalg.eigvalsh(jw)
+    sv_g = np.sort(np.maximum(jw_eigs[k:], 0.0))[::-1]
+    sigma_1 = max(float(sv_g[0]), 1e-300)
+    eff_rank_tol = float(max(m, n) * eps) if rank_tol is None else float(rank_tol)
+    sv_thresh = eff_rank_tol * sigma_1
+    r_g = int(np.sum(sv_g > sv_thresh))
+
     h_norm = max(float(np.linalg.norm(H, "fro")), 1.0)
-    symmetry_err = float(np.linalg.norm(H - H.T, "fro") / h_norm)
-    pos_diag_ok = bool(np.all(np.diag(H) >= -rtol * h_norm) and float(np.trace(H)) > 0.0)
-    iso_ok = (orth_err <= rtol) if require_full_rank else (partial_isometry_err <= rtol)
-    certified = bool(iso_ok and symmetry_err <= rtol and recon_err <= rtol and pos_diag_ok)
+    h_asym = float(np.linalg.norm(H - H.T, "fro"))
+    symmetry_err = float(h_asym / h_norm)
+    H_sym = 0.5 * (H + H.T)
+    h_sym_norm = max(float(np.linalg.norm(H_sym, "fro")), 1.0)
+    eig_unc_h = max(0.5 * h_asym, 10.0 * k * eps * h_sym_norm)
+    eigs_h_asc = np.linalg.eigvalsh(H_sym)
+    min_eig_h = float(eigs_h_asc[0])
+    eigs_h_desc = eigs_h_asc[::-1]
+
+    gram_sym = 0.5 * (gram + gram.T)
+    sv_u_desc = np.sqrt(np.maximum(np.linalg.eigvalsh(gram_sym)[::-1], 0.0))
+    if require_full_rank:
+        iso_ok = orth_err <= rtol
+        psd_ok = (r_g == k) and (min_eig_h > eig_unc_h)
+        active_sv_err = float(np.max(np.abs(sv_u_desc - 1.0))) if k > 0 else 0.0
+        null_sv_err = 0.0
+    else:
+        iso_ok = partial_isometry_err <= rtol
+        psd_ok = min_eig_h >= -eig_unc_h
+        active_sv_err = float(np.max(np.abs(sv_u_desc[:r_g] - 1.0))) if r_g > 0 else 0.0
+        null_sv_err = float(np.max(sv_u_desc[r_g:])) if r_g < k else 0.0
+
+    if r_g > 0:
+        h_spec_diff = np.abs(eigs_h_desc[:r_g] - sv_g[:r_g])
+        h_spec_tol = rtol * sv_g[:r_g] + eig_unc_h
+        h_spec_ok = bool(np.all(h_spec_diff <= h_spec_tol))
+        h_spec_err = float(np.max(h_spec_diff / np.maximum(sv_g[:r_g], sv_thresh)))
+    else:
+        h_spec_ok = False
+        h_spec_err = float("inf")
+
+    support_err = max(active_sv_err, null_sv_err)
+    support_ok = bool((active_sv_err <= rtol) and (null_sv_err <= rtol) and h_spec_ok)
+    certified = bool(iso_ok and symmetry_err <= rtol and recon_err <= rtol and psd_ok and support_ok)
     return {
         "certified": certified,
         "orth_err": orth_err,
         "partial_isometry_err": partial_isometry_err,
         "symmetry_err": symmetry_err,
         "recon_err": recon_err,
+        "min_eig_h": min_eig_h,
+        "eig_uncertainty_h": eig_unc_h,
+        "numerical_rank_g": r_g,
+        "rank_tol": eff_rank_tol,
+        "support_err": support_err,
+        "h_spec_err": h_spec_err,
     }
 
 
@@ -264,8 +331,9 @@ def verify_inv_sqrt_identity(
     rtol: float = 1e-6,
 ) -> dict[str, float | bool]:
     """Verify defining SPD inverse-square-root identities A Z^2 = I and Z A Z = I
-    in safely pre-scaled coordinates (A_s = A / s, Z_s = Z * sqrt(s)) using strictly
-    SVD-free Frobenius norms.
+    and strict positive definiteness of both A and Z (via symmetric eigenvalues above
+    numerical uncertainty) in safely pre-scaled coordinates (A_s = A / s, Z_s = Z * sqrt(s))
+    with zero SVD calls.
     """
     A_s, frob_scaled, exp = _safe_frobenius_prescale(A)
     Z_arr = np.asarray(Z, dtype=float)
@@ -280,20 +348,44 @@ def verify_inv_sqrt_identity(
             "gz2_err": float("inf"),
             "zaz_err": float("inf"),
             "sym_err": float("inf"),
+            "a_sym_err": float("inf"),
+            "min_eig_a": float("-inf"),
+            "min_eig_z": float("-inf"),
+            "eig_uncertainty_z": float("inf"),
         }
     Z_s = _safe_scale_by_sqrt_frob(Z_arr, frob_scaled, exp, invert=False)
     n = A_s.shape[0]
+    eps = float(np.finfo(float).eps)
     I_n = np.eye(n)
     gz2_err = float(np.linalg.norm(A_s @ (Z_s @ Z_s) - I_n, "fro") / math.sqrt(n))
     zaz_err = float(np.linalg.norm(Z_s @ A_s @ Z_s - I_n, "fro") / math.sqrt(n))
-    sym_err = float(np.linalg.norm(Z_s - Z_s.T, "fro") / max(float(np.linalg.norm(Z_s, "fro")), 1.0))
-    pos_diag_ok = bool(np.all(np.diag(Z_s) > 0.0))
-    certified = bool(gz2_err <= rtol and zaz_err <= rtol and sym_err <= rtol and pos_diag_ok)
+    a_asym = float(np.linalg.norm(A_s - A_s.T, "fro"))
+    a_sym_err = float(a_asym / max(float(np.linalg.norm(A_s, "fro")), 1.0))
+    z_asym = float(np.linalg.norm(Z_s - Z_s.T, "fro"))
+    sym_err = float(z_asym / max(float(np.linalg.norm(Z_s, "fro")), 1.0))
+    A_sym = 0.5 * (A_s + A_s.T)
+    Z_sym = 0.5 * (Z_s + Z_s.T)
+    eig_unc_a = max(0.5 * a_asym, 10.0 * n * eps * max(float(np.linalg.norm(A_sym, "fro")), 1.0))
+    eig_unc_z = max(0.5 * z_asym, 10.0 * n * eps * max(float(np.linalg.norm(Z_sym, "fro")), 1.0))
+    min_eig_a = float(np.linalg.eigvalsh(A_sym)[0])
+    min_eig_z = float(np.linalg.eigvalsh(Z_sym)[0])
+    spd_ok = bool((min_eig_a > eig_unc_a) and (min_eig_z > eig_unc_z))
+    certified = bool(
+        gz2_err <= rtol
+        and zaz_err <= rtol
+        and sym_err <= rtol
+        and a_sym_err <= rtol
+        and spd_ok
+    )
     return {
         "certified": certified,
         "gz2_err": gz2_err,
         "zaz_err": zaz_err,
         "sym_err": sym_err,
+        "a_sym_err": a_sym_err,
+        "min_eig_a": min_eig_a,
+        "min_eig_z": min_eig_z,
+        "eig_uncertainty_z": eig_unc_z,
     }
 
 
@@ -305,6 +397,7 @@ def newton_schulz_polar_kernel(
     certify: bool = True,
     certify_tol: float = 1e-7,
     require_full_rank: bool = True,
+    rank_tol: float | None = None,
 ) -> np.ndarray | tuple[np.ndarray, list[np.ndarray]]:
     """Strictly SVD-free, matrix-multiply-only Newton-Schulz polar iteration (Muon core).
 
@@ -313,8 +406,9 @@ def newton_schulz_polar_kernel(
     dynamic range flushes any nonzero entry to zero during normalization). Transposes wide
     inputs (m < n) so the inner Gram matrix X^T X always has size min(m, n) x min(m, n),
     applies X_{k+1} = 0.5 X_k (3 I - X_k^T X_k) with zero SVD calls, restores the original
-    orientation in both the result and recorded history, and verifies the defining polar
-    identities before certifying the answer (when certify=True).
+    orientation in both the result and recorded history, and verifies defining polar
+    identities, symmetric-factor positivity, and rank-support convergence before certifying
+    the answer (when certify=True).
     """
     X, _, _ = _safe_frobenius_prescale(G)
     if X.ndim != 2:
@@ -332,7 +426,13 @@ def newton_schulz_polar_kernel(
     if not np.all(np.isfinite(X_out)):
         raise FloatingPointError("Newton-Schulz polar iteration produced non-finite entries.")
     if certify:
-        check = verify_polar_identity(G, X_out, rtol=certify_tol, require_full_rank=require_full_rank)
+        check = verify_polar_identity(
+            G,
+            X_out,
+            rtol=certify_tol,
+            require_full_rank=require_full_rank,
+            rank_tol=rank_tol,
+        )
         if not check["certified"]:
             raise RuntimeError(f"Newton-Schulz polar defining identity check failed: {check}")
     return (X_out, history) if record_iterates else X_out
