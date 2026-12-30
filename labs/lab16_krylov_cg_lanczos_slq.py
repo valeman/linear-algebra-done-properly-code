@@ -549,11 +549,10 @@ def _energy_ratio(ee_m: float, ee_e: int, e0_m: float, e0_e: int) -> float:
     if not math.isfinite(ee_m):
         return math.nan
     if ee_m <= 0.0:
-        return 1e-16
+        return 0.0
     q, r = divmod(ee_e - e0_e, 2)
     ratio_s = math.sqrt(math.ldexp(ee_m / e0_m, r))
-    val = float(_ldexp_safe(np.array([ratio_s], dtype=float), q)[0])
-    return max(val, 1e-16)
+    return float(_ldexp_safe(np.array([ratio_s], dtype=float), q)[0])
 
 
 def conjugate_gradient(
@@ -1025,13 +1024,13 @@ def gmres_arnoldi(
         if r_norm <= tol:
             return _pack(x_cand, rel_res, "converged")
         if breakdown:
+            rel_res[-1] = best_r
             if v_raw_norm == 0.0:
                 return _pack(best_x, rel_res, "breakdown")
             # Happy Krylov breakdown on full-rank H_sub whose binary64 residual still exceeds tol
             svals = np.linalg.svd(H[: k + 1, : k + 1], compute_uv=False)
             if svals.size == 0 or svals[0] == 0.0 or svals[-1] <= 1e-14 * svals[0]:
                 return _pack(best_x, rel_res, "breakdown")
-            rel_res[-1] = best_r
             return _pack(best_x, rel_res, "stagnated")
     if m_cap == n and max_iter > n:
         status = "stagnated"
@@ -1185,10 +1184,11 @@ def lanczos_tridiag(
     step-budget handling, and distinct reporting of certified exact invariant-subspace
     breakdown ('invariant_subspace', certified via exact dyadic arithmetic), uncertified
     floating-point zero residual ('numerical_zero', when computed beta_j == 0 without
-    exact invariance certification), starting-vector dynamic-range loss ('range_loss',
-    when normalizing v0 drops a nonzero coordinate or nonzero entries span > 500 binary
-    exponents, returned before continuing with a changed Krylov span), and
-    tolerance-triggered early stopping (0 < beta_j <= breakdown_tol * scale ->
+    exact invariance certification), dynamic-range loss ('range_loss', when normalizing
+    v0 drops a nonzero coordinate or nonzero entries span > 500 binary exponents, or when
+    an intermediate wide-span Ritz scalar underflows binary64 or normalizing w_j / beta_j
+    drops a nonzero coordinate, returned before continuing with a changed Krylov span),
+    and tolerance-triggered early stopping (0 < beta_j <= breakdown_tol * scale ->
     'breakdown_tol'). The achieved node count is len(alphas) <= m; polynomial exactness
     up to degree 2*len(alphas) - 1 holds in exact arithmetic for completed or certified
     exact-breakdown runs. Other statuses: 'completed', 'empty_run', 'zero_start',
@@ -1273,44 +1273,58 @@ def lanczos_tridiag(
         st = "completed" if (np.all(np.isfinite(al_out)) and np.all(np.isfinite(be_out))) else "overflow"
         return _pack(al_out, be_out, st)
 
-    # Wide dynamic-range path: active-column per-step exponent tracking avoids flushing
-    # active small eigenvalues (e.g. diag(1e-200, 1e200) starting from q1 = e1).
-    b_prev_u = 0.0
-    e_bprev = 0
+    # Wide dynamic-range path: keep w = A @ q_j in per-coordinate (mantissa, exponent) form
+    # and evaluate alpha_j via exact arbitrary-precision _vecexp_dot before float64 conversion,
+    # avoiding single-exponent row packing loss (e.g. [[2^-600, 2^600], [2^600, 0]]).
+    qm, qe = _to_vecexp(q)
+    q_prev_m = np.zeros_like(qm)
+    q_prev_e = np.zeros_like(qe)
+    b_prev_m = 0.0
+    b_prev_e = 0
     for j in range(m):
-        w_u, e_w = _safe_matvec_exp(A_arr, q)
-        w_is_zero = not np.any(w_u != 0.0)
-        if j > 0 and b_prev_u != 0.0:
-            if w_is_zero:
-                e_cur = e_bprev
-                w_cur = -(b_prev_u * q_prev)
-                w_raw_norm_cur = 0.0
-                b_prev_cur = b_prev_u
-            else:
-                e_cur = max(e_w, e_bprev)
-                w_scaled = _ldexp_safe(w_u, e_w - e_cur)
-                b_prev_cur = float(_ldexp_safe(np.array([b_prev_u], dtype=float), e_bprev - e_cur)[0])
-                w_cur = w_scaled - b_prev_cur * q_prev
-                w_raw_norm_cur = _scaled_norm(w_scaled)
-        else:
-            e_cur = e_w
-            w_cur = w_u.copy()
-            w_raw_norm_cur = 0.0 if w_is_zero else _scaled_norm(w_u)
-            b_prev_cur = 0.0
+        wm, we = _vecexp_matvec(A_arr, qm, qe)
+        w_raw_m, w_raw_e = _vecexp_norm_exp(wm, we)
+        if j > 0 and b_prev_m != 0.0:
+            wm, we = _vecexp_axpy(wm, we, -b_prev_m, b_prev_e, q_prev_m, q_prev_e)
 
-        alpha_u = float(np.dot(q, w_cur))
-        alpha_val = float(_ldexp_safe(np.array([alpha_u], dtype=float), e_cur)[0]) if alpha_u != 0.0 else 0.0
-        if not math.isfinite(alpha_val):
+        alpha_m, alpha_e = _vecexp_dot(qm, qe, wm, we)
+        if not math.isfinite(alpha_m):
             return _pack(alphas[:j], betas[: max(j - 1, 0)], "overflow")
+        if alpha_m == 0.0:
+            alpha_val = 0.0
+        else:
+            alpha_val = float(_ldexp_safe(np.array([alpha_m], dtype=float), alpha_e)[0])
+            if not math.isfinite(alpha_val):
+                return _pack(alphas[:j], betas[: max(j - 1, 0)], "overflow")
+            if alpha_val == 0.0:
+                return _pack(alphas[:j], betas[: max(j - 1, 0)], "range_loss")
         alphas[j] = alpha_val
-        w_cur = w_cur - alpha_u * q
 
         if j < m - 1:
-            b_u, e_bu = _scaled_norm_exp(w_cur)
-            b_cur = float(_ldexp_safe(np.array([b_u], dtype=float), e_bu)[0]) if b_u != 0.0 else 0.0
-            scale_cur = max(w_raw_norm_cur, abs(alpha_u), b_prev_cur)
-            if b_u == 0.0 or (breakdown_tol > 0.0 and scale_cur > 0.0 and b_cur <= breakdown_tol * scale_cur):
-                if b_u == 0.0:
+            wm, we = _vecexp_axpy(wm, we, -alpha_m, alpha_e, qm, qe)
+            b_m, b_e = _vecexp_norm_exp(wm, we)
+
+            # Exponent-safe comparison: b_m * 2**b_e <= breakdown_tol * max(||A q_j||, |alpha_j|, beta_{j-1})
+            tol_stop = False
+            if b_m > 0.0 and breakdown_tol > 0.0:
+                scale_terms = [
+                    (m_t, e_t)
+                    for m_t, e_t in (
+                        (w_raw_m, w_raw_e),
+                        (abs(alpha_m), alpha_e),
+                        (b_prev_m, b_prev_e),
+                    )
+                    if m_t > 0.0
+                ]
+                if scale_terms:
+                    scale_m, scale_e = max(scale_terms, key=lambda pair: (pair[1], pair[0]))
+                    bt_m, bt_e = math.frexp(breakdown_tol)
+                    tol_m, tol_de = math.frexp(bt_m * scale_m)
+                    tol_e = bt_e + scale_e + tol_de
+                    tol_stop = (b_e, b_m) <= (tol_e, tol_m)
+
+            if b_m == 0.0 or tol_stop:
+                if b_m == 0.0:
                     is_cert_inv = (
                         (j == 0)
                         and (not start_range_loss)
@@ -1320,15 +1334,33 @@ def lanczos_tridiag(
                 else:
                     stop_kind = "breakdown_tol"
                 return _pack(alphas[: j + 1], betas[:j], stop_kind)
-            beta_val = float(_ldexp_safe(np.array([b_u], dtype=float), e_cur + e_bu)[0])
+
+            beta_val = float(_ldexp_safe(np.array([b_m], dtype=float), b_e)[0])
             if not math.isfinite(beta_val):
                 return _pack(alphas[: j + 1], betas[:j], "overflow")
+            if beta_val == 0.0:
+                return _pack(alphas[: j + 1], betas[:j], "range_loss")
+
+            # Normalize w_ve / beta_j into the next unit vector q_{j+1}; refuse with range_loss
+            # if binary64 conversion drops any nonzero coordinate of w_ve.
+            q_next_m = np.zeros_like(wm)
+            q_next_e = np.zeros_like(we)
+            for idx in range(wm.size):
+                wmi = float(wm[idx])
+                if wmi != 0.0:
+                    qmi, dei = math.frexp(wmi / b_m)
+                    q_next_m[idx] = qmi
+                    q_next_e[idx] = int(we[idx]) - b_e + dei
+            q_next = _vecexp_to_float(q_next_m, q_next_e)
+            if not np.all(np.isfinite(q_next)):
+                return _pack(alphas[: j + 1], betas[:j], "overflow")
+            if np.any((wm != 0.0) & (q_next == 0.0)):
+                return _pack(alphas[: j + 1], betas[:j], "range_loss")
+
             betas[j] = beta_val
-            b_prev_u = b_u
-            e_bprev = e_cur + e_bu
-            w_normed = _ldexp_safe(w_cur, -e_bu)
-            q_prev = q
-            q = w_normed / b_u
+            b_prev_m, b_prev_e = b_m, b_e
+            q_prev_m, q_prev_e = qm, qe
+            qm, qe = _to_vecexp(q_next)
 
     return _pack(alphas, betas, "completed")
 
