@@ -210,8 +210,9 @@ def pca_whitening_and_hessian_gd_study(seed: int = 9) -> dict[str, object]:
 
 
 def householder_tridiagonal_and_shifted_qr(n: int = 8, seed: int = 23) -> dict[str, float]:
-    """Verify Householder tridiagonalization + Wilkinson-shifted symmetric QR iteration
-    matches numpy.linalg.eigh to machine precision.
+    """Pedagogical dense-QR demonstration of Householder tridiagonalization + Wilkinson-shifted
+    symmetric QR iteration (deflation tolerance 1e-14, explicit dense QR/matmul in Stage 2;
+    production libraries use O(n) implicit band-preserving Givens steps with eps_mach deflation).
     """
     rng = np.random.default_rng(seed)
     M = rng.standard_normal((n, n))

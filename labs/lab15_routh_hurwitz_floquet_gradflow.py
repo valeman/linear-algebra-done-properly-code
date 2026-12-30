@@ -11,7 +11,9 @@ import sympy as sp
 
 
 def hurwitz_matrix(coeffs: list[float] | np.ndarray) -> np.ndarray:
-    """Build the n x n Hurwitz matrix H for polynomial p(s) = a_0 s^n + a_1 s^{n-1} + ... + a_n."""
+    """Build the n x n floating-point Hurwitz matrix H for diagnostic evaluation of
+    p(s) = a_0 s^n + a_1 s^{n-1} + ... + a_n.
+    """
     a = np.asarray(coeffs, dtype=float)
     n = len(a) - 1
     H = np.zeros((n, n), dtype=float)
@@ -24,17 +26,63 @@ def hurwitz_matrix(coeffs: list[float] | np.ndarray) -> np.ndarray:
 
 
 def hurwitz_leading_minors(coeffs: list[float] | np.ndarray) -> list[float]:
-    """Return leading principal minors Delta_1, ..., Delta_n of the Hurwitz matrix."""
+    """Return floating-point (binary64) leading principal minors Delta_1, ..., Delta_n of the
+    Hurwitz matrix strictly as numerical diagnostics (not a strict stability certificate:
+    near-zero boundary minors can suffer positive roundoff noise; use
+    ``certify_routh_hurwitz_exact`` before issuing any stability verdict).
+    """
     H = hurwitz_matrix(coeffs)
     return [float(np.linalg.det(H[: k + 1, : k + 1])) for k in range(H.shape[0])]
+
+
+def hurwitz_leading_minors_exact(coeffs: list[object] | np.ndarray) -> list[sp.Rational]:
+    """Compute exact rational leading principal minors Delta_1, ..., Delta_n of the Hurwitz
+    matrix in SymPy (converting each numeric coefficient to an exact ``sympy.Rational``).
+    """
+    a = [sp.Rational(c) for c in coeffs]
+    n = len(a) - 1
+    if n < 1:
+        raise ValueError("Polynomial degree must be at least 1.")
+    H = sp.Matrix(
+        n,
+        n,
+        lambda i, j: a[2 * j + 1 - i] if 0 <= 2 * j + 1 - i <= n else sp.Integer(0),
+    )
+    return [sp.Rational(H[: k + 1, : k + 1].det()) for k in range(n)]
+
+
+def certify_routh_hurwitz_exact(
+    coeffs: list[object] | np.ndarray, diag_tol: float = 1e-10
+) -> dict[str, object]:
+    """Compute floating-point diagnostic Hurwitz minors and resolve all signs (always
+    evaluating exact rational minors in SymPy before issuing a verdict, especially when any
+    diagnostic minor is uncertain or near zero).
+    """
+    a_rat = [sp.Rational(c) for c in coeffs]
+    if len(a_rat) < 2 or a_rat[0] == 0:
+        raise ValueError("Leading coefficient must be nonzero and degree at least 1.")
+    if a_rat[0] < 0:
+        a_rat = [-c for c in a_rat]
+    diag_minors = hurwitz_leading_minors([float(c) for c in a_rat])
+    uncertain = any(abs(m) <= diag_tol for m in diag_minors)
+    exact_minors = hurwitz_leading_minors_exact(a_rat)
+    is_hurwitz = all(m > 0 for m in exact_minors)
+    return {
+        "diagnostic_minors_float": diag_minors,
+        "diagnostic_uncertain": bool(uncertain),
+        "exact_minors": exact_minors,
+        "is_hurwitz": bool(is_hurwitz),
+    }
 
 
 def verify_routh_hurwitz_symbolic() -> dict[str, object]:
     """Symbolically verify the Routh-Hurwitz stability criterion on a 4th-order feedback
     characteristic polynomial p(s) = s^4 + 4 s^3 + 7 s^2 + k_d s + k_p, deriving the exact
-    algebraic stability boundary k_p > 0, k_d > 0, 28 k_d - 16 k_p - k_d^2 > 0.
+    algebraic stability boundary k_p > 0, k_d > 0, 28 k_d - 16 k_p - k_d^2 > 0, and
+    contrasting floating-point diagnostic minors against exact rational verdicts on stable
+    (6, 4), unstable (6, 10), and boundary (4, 6) = (s^2 + 1)(s^2 + 4s + 6).
     """
-    kp, kd = sp.symbols("kp kd", real=True)
+    kp, kd, s = sp.symbols("kp kd s", real=True)
     # p(s) = s^4 + 4 s^3 + 7 s^2 + kd s + kp
     H = sp.Matrix(
         [
@@ -58,11 +106,16 @@ def verify_routh_hurwitz_symbolic() -> dict[str, object]:
         and sp.expand(d4 - kp * d3) == 0
     )
 
-    # Verify numerical root agreement at stable (kp=4, kd=6) and unstable (kp=10, kd=6) points
+    # Verify numerical root agreement at stable (kd=6, kp=4), unstable (kd=6, kp=10),
+    # and boundary (kd=4, kp=6) where p(s) = (s^2 + 1)(s^2 + 4s + 6) has roots +-i
     roots_stable = np.roots([1.0, 4.0, 7.0, 6.0, 4.0])
     roots_unstable = np.roots([1.0, 4.0, 7.0, 6.0, 10.0])
-    minors_stable = hurwitz_leading_minors([1.0, 4.0, 7.0, 6.0, 4.0])
-    minors_unstable = hurwitz_leading_minors([1.0, 4.0, 7.0, 6.0, 10.0])
+    cert_stable = certify_routh_hurwitz_exact([1, 4, 7, 6, 4])
+    cert_unstable = certify_routh_hurwitz_exact([1, 4, 7, 6, 10])
+    cert_boundary = certify_routh_hurwitz_exact([1, 4, 7, 4, 6])
+    boundary_factorization_ok = (
+        sp.expand((s**2 + 1) * (s**2 + 4 * s + 6) - (s**4 + 4 * s**3 + 7 * s**2 + 4 * s + 6)) == 0
+    )
 
     return {
         "d1": str(d1),
@@ -71,15 +124,21 @@ def verify_routh_hurwitz_symbolic() -> dict[str, object]:
         "ok_formulas": bool(ok_formulas),
         "stable_max_re": float(np.max(np.real(roots_stable))),
         "unstable_max_re": float(np.max(np.real(roots_unstable))),
-        "minors_stable": minors_stable,
-        "minors_unstable": minors_unstable,
+        "minors_stable": cert_stable["diagnostic_minors_float"],
+        "minors_unstable": cert_unstable["diagnostic_minors_float"],
+        "minors_boundary_float": cert_boundary["diagnostic_minors_float"],
+        "minors_boundary_exact": [int(m) for m in cert_boundary["exact_minors"]],
+        "boundary_is_hurwitz_exact": cert_boundary["is_hurwitz"],
+        "boundary_diagnostic_uncertain": cert_boundary["diagnostic_uncertain"],
+        "boundary_factorization_ok": bool(boundary_factorization_ok),
     }
 
 
 def floquet_parametric_resonance_study() -> dict[str, object]:
     """Compute the Floquet monodromy matrix M = Phi(T, 0) for a damped Mathieu oscillator
         x'' + 2 zeta x' + (omega0^2 + a cos(2 t)) x = 0   (period T = pi)
-    across forcing amplitudes a in [0, 3.0], exposing parametric resonance tongues (rho(M) > 1).
+    across forcing amplitudes a in [0, 2.5] (51-point grid, increment 0.05), exposing
+    parametric resonance tongues (rho(M) > 1).
     """
     zeta = 0.12
     omega0 = 1.0

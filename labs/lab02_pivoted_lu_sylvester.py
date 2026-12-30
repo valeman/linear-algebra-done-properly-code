@@ -52,6 +52,32 @@ def lu_partial_pivot(A: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray,
     return P, L, U, swaps
 
 
+def lu_complete_pivot(A: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Gaussian elimination with complete pivoting (P A Q = L U) using first row-major tie-breaking."""
+    n = A.shape[0]
+    U = A.astype(float).copy()
+    L = np.eye(n, dtype=float)
+    P = np.eye(n, dtype=float)
+    Q = np.eye(n, dtype=float)
+    for k in range(n - 1):
+        sub = np.abs(U[k:, k:])
+        rel_p, rel_q = np.unravel_index(int(np.argmax(sub)), sub.shape)
+        piv_p, piv_q = k + int(rel_p), k + int(rel_q)
+        if U[piv_p, piv_q] == 0.0:
+            break
+        if piv_p != k:
+            U[[k, piv_p], :] = U[[piv_p, k], :]
+            P[[k, piv_p], :] = P[[piv_p, k], :]
+            if k > 0:
+                L[[k, piv_p], :k] = L[[piv_p, k], :k]
+        if piv_q != k:
+            U[:, [k, piv_q]] = U[:, [piv_q, k]]
+            Q[:, [k, piv_q]] = Q[:, [piv_q, k]]
+        L[k + 1 :, k] = U[k + 1 :, k] / U[k, k]
+        U[k + 1 :, k:] -= np.outer(L[k + 1 :, k], U[k, k:])
+    return P, Q, L, U
+
+
 def forward_sub(L: np.ndarray, b: np.ndarray) -> np.ndarray:
     """Solve lower-triangular L y = b."""
     n = L.shape[0]
@@ -338,11 +364,12 @@ def gp_marginal_log_likelihood_woodbury(
 def mixed_precision_iterative_refinement(
     n: int = 32, cond: float = 100.0, n_steps: int = 4, seed: int = 19
 ) -> dict[str, object]:
-    """Demonstrate iterative refinement with FP16-quantized LU factors and FP64 residuals.
+    """Demonstrate iterative refinement with FP16-rounded LU factors and FP64 residuals.
 
-    Simulates quantized factors by rounding A to FP16, factoring in FP64, and rounding
-    the resulting L, U factors to FP16 before refining x_{k+1} = x_k + d_k with FP64
-    residuals r_k = b - A x_k.
+    Simulates quantized factors in float64 arrays by rounding A to FP16, factoring in FP64,
+    and rounding L, U to FP16, then solving triangular systems via O(n^2) forward/backward
+    substitution against the original FP64 right-hand side b. The initial entry rel_errs[0]
+    is therefore the unrefined solve with FP16-rounded factors (not a pure FP16 solve).
     """
     rng = np.random.default_rng(seed)
     U, _ = np.linalg.qr(rng.standard_normal((n, n)))
@@ -359,8 +386,8 @@ def mixed_precision_iterative_refinement(
     U16 = U_fac.astype(np.float16).astype(np.float64)
 
     def solve_low_prec(rhs: np.ndarray) -> np.ndarray:
-        y = np.linalg.solve(L16, P @ rhs)
-        return np.linalg.solve(U16, y)
+        y = forward_sub(L16, P @ rhs)
+        return backward_sub(U16, y)
 
     x = solve_low_prec(b)
     rel_errs = [float(np.linalg.norm(x - x_true) / np.linalg.norm(x_true))]
@@ -372,6 +399,7 @@ def mixed_precision_iterative_refinement(
     return {
         "cond": cond,
         "rel_errs": rel_errs,
+        "unrefined_fp16_factors_err": rel_errs[0],
         "initial_fp16_err": rel_errs[0],
         "refined_err": rel_errs[-1],
     }

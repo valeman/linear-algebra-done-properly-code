@@ -146,12 +146,16 @@ def ssm_discretization_benchmark(
 
 def _safe_frobenius_prescale(M: np.ndarray) -> tuple[np.ndarray, float, int]:
     """Scale a nonzero finite matrix M by an exact power of two so max|M_s| in [0.5, 1)
-    before computing ||M_s||_F, preventing overflow/underflow in squaring.
+    before computing ||M_s||_F, guaranteeing safe norm accumulation without squaring
+    overflow/underflow on uniform extreme scales (e.g., 1e200 * I or 1e-200 * I).
 
     Returns (M_scaled / frob_scaled, frob_scaled, exp) so that:
       - ||M||_F = 2^exp * frob_scaled,
       - M / ||M||_F = M_scaled / frob_scaled (unit Frobenius norm, zero SVD calls).
-    Raises ValueError if M is non-finite or identically zero.
+
+    Raises ValueError if M is empty, non-finite, or identically zero, and raises
+    FloatingPointError if extreme internal dynamic range (e.g., diag(1e200, 1e-200))
+    flushes any nonzero entry to zero during pre-scaling or Frobenius normalization.
     """
     M_arr = np.asarray(M, dtype=float)
     if M_arr.size == 0 or not np.all(np.isfinite(M_arr)):
@@ -160,54 +164,201 @@ def _safe_frobenius_prescale(M: np.ndarray) -> tuple[np.ndarray, float, int]:
     if max_abs == 0.0:
         raise ValueError("Input matrix must be nonzero for Newton-Schulz Frobenius scaling.")
     _, exp = math.frexp(max_abs)
-    M_scaled = np.ldexp(M_arr, -exp)
+    with np.errstate(over="ignore", under="ignore"):
+        M_scaled = np.ldexp(M_arr, -exp)
+    if np.any((M_arr != 0.0) & (M_scaled == 0.0)):
+        raise FloatingPointError(
+            "Unsupported dynamic range: pre-scaling underflowed a nonzero entry to zero."
+        )
     frob_scaled = float(np.linalg.norm(M_scaled, "fro"))
-    return M_scaled / frob_scaled, frob_scaled, exp
+    if not math.isfinite(frob_scaled) or frob_scaled == 0.0:
+        raise FloatingPointError("Frobenius norm accumulation failed to produce a finite positive norm.")
+    with np.errstate(over="ignore", under="ignore"):
+        M_norm = M_scaled / frob_scaled
+    if not np.all(np.isfinite(M_norm)) or np.any((M_arr != 0.0) & (M_norm == 0.0)):
+        raise FloatingPointError(
+            "Unsupported dynamic range: Frobenius normalization lost a nonzero entry."
+        )
+    return M_norm, frob_scaled, exp
 
 
 def _safe_scale_by_sqrt_frob(M: np.ndarray, frob_scaled: float, exp: int, *, invert: bool) -> np.ndarray:
     """Multiply M by (2^exp * frob_scaled)^{-1/2} (invert=True) or ^{+1/2} (invert=False)
     using separate integer exponent halving and O(1) mantissa square root.
+
+    Raises FloatingPointError if rescaling overflows binary64 range or flushes a nonzero entry to zero.
     """
+    M_arr = np.asarray(M, dtype=float)
     q, r = divmod(exp, 2)
     sqrt_mant = math.sqrt(math.ldexp(frob_scaled, r))
-    if invert:
-        return np.ldexp(M / sqrt_mant, -q)
-    return np.ldexp(M * sqrt_mant, q)
+    with np.errstate(over="ignore", under="ignore"):
+        out = np.ldexp(M_arr / sqrt_mant, -q) if invert else np.ldexp(M_arr * sqrt_mant, q)
+    if not np.all(np.isfinite(out)):
+        raise FloatingPointError("Unsupported dynamic range: square-root rescaling overflowed binary64.")
+    if np.any((M_arr != 0.0) & (out == 0.0)):
+        raise FloatingPointError(
+            "Unsupported dynamic range: square-root rescaling underflowed a nonzero entry to zero."
+        )
+    return out
+
+
+def verify_polar_identity(
+    G: np.ndarray,
+    U: np.ndarray,
+    *,
+    rtol: float = 1e-7,
+    require_full_rank: bool = True,
+) -> dict[str, float | bool]:
+    """Verify defining polar identities for U = polar(G) using strictly SVD-free Frobenius norms.
+
+    Checks (in safely pre-scaled coordinates G_s = G / ||G||_F, using the smaller min(m, n) x min(m, n)
+    Gram matrix for wide inputs):
+      - Full-rank semi-orthogonality: ||U^T U - I_n||_F / sqrt(n) (m >= n) or ||U U^T - I_m||_F / sqrt(m) (m < n)
+      - Partial isometry identity:    ||U U^T U - U||_F / max(||U||_F, 1)
+      - Polar factor symmetry:        ||H - H^T||_F / max(||H||_F, 1) where H = U^T G_s (m >= n) or G_s U^T (m < n)
+      - Reconstruction identity:      ||U H - G_s||_F / ||G_s||_F (m >= n) or ||H U - G_s||_F / ||G_s||_F (m < n)
+    """
+    G_s, _, _ = _safe_frobenius_prescale(G)
+    U_arr = np.asarray(U, dtype=float)
+    if U_arr.shape != G_s.shape or not np.all(np.isfinite(U_arr)):
+        return {
+            "certified": False,
+            "orth_err": float("inf"),
+            "partial_isometry_err": float("inf"),
+            "symmetry_err": float("inf"),
+            "recon_err": float("inf"),
+        }
+    m, n = G_s.shape
+    g_norm = max(float(np.linalg.norm(G_s, "fro")), 1e-300)
+    u_norm = max(float(np.linalg.norm(U_arr, "fro")), 1.0)
+    if m >= n:
+        gram = U_arr.T @ U_arr
+        orth_err = float(np.linalg.norm(gram - np.eye(n), "fro") / math.sqrt(n))
+        partial_isometry_err = float(np.linalg.norm(U_arr @ gram - U_arr, "fro") / u_norm)
+        H = U_arr.T @ G_s
+        recon_err = float(np.linalg.norm(U_arr @ H - G_s, "fro") / g_norm)
+    else:
+        gram = U_arr @ U_arr.T
+        orth_err = float(np.linalg.norm(gram - np.eye(m), "fro") / math.sqrt(m))
+        partial_isometry_err = float(np.linalg.norm(gram @ U_arr - U_arr, "fro") / u_norm)
+        H = G_s @ U_arr.T
+        recon_err = float(np.linalg.norm(H @ U_arr - G_s, "fro") / g_norm)
+    h_norm = max(float(np.linalg.norm(H, "fro")), 1.0)
+    symmetry_err = float(np.linalg.norm(H - H.T, "fro") / h_norm)
+    pos_diag_ok = bool(np.all(np.diag(H) >= -rtol * h_norm) and float(np.trace(H)) > 0.0)
+    iso_ok = (orth_err <= rtol) if require_full_rank else (partial_isometry_err <= rtol)
+    certified = bool(iso_ok and symmetry_err <= rtol and recon_err <= rtol and pos_diag_ok)
+    return {
+        "certified": certified,
+        "orth_err": orth_err,
+        "partial_isometry_err": partial_isometry_err,
+        "symmetry_err": symmetry_err,
+        "recon_err": recon_err,
+    }
+
+
+def verify_inv_sqrt_identity(
+    A: np.ndarray,
+    Z: np.ndarray,
+    *,
+    rtol: float = 1e-6,
+) -> dict[str, float | bool]:
+    """Verify defining SPD inverse-square-root identities A Z^2 = I and Z A Z = I
+    in safely pre-scaled coordinates (A_s = A / s, Z_s = Z * sqrt(s)) using strictly
+    SVD-free Frobenius norms.
+    """
+    A_s, frob_scaled, exp = _safe_frobenius_prescale(A)
+    Z_arr = np.asarray(Z, dtype=float)
+    if (
+        A_s.ndim != 2
+        or A_s.shape[0] != A_s.shape[1]
+        or Z_arr.shape != A_s.shape
+        or not np.all(np.isfinite(Z_arr))
+    ):
+        return {
+            "certified": False,
+            "gz2_err": float("inf"),
+            "zaz_err": float("inf"),
+            "sym_err": float("inf"),
+        }
+    Z_s = _safe_scale_by_sqrt_frob(Z_arr, frob_scaled, exp, invert=False)
+    n = A_s.shape[0]
+    I_n = np.eye(n)
+    gz2_err = float(np.linalg.norm(A_s @ (Z_s @ Z_s) - I_n, "fro") / math.sqrt(n))
+    zaz_err = float(np.linalg.norm(Z_s @ A_s @ Z_s - I_n, "fro") / math.sqrt(n))
+    sym_err = float(np.linalg.norm(Z_s - Z_s.T, "fro") / max(float(np.linalg.norm(Z_s, "fro")), 1.0))
+    pos_diag_ok = bool(np.all(np.diag(Z_s) > 0.0))
+    certified = bool(gz2_err <= rtol and zaz_err <= rtol and sym_err <= rtol and pos_diag_ok)
+    return {
+        "certified": certified,
+        "gz2_err": gz2_err,
+        "zaz_err": zaz_err,
+        "sym_err": sym_err,
+    }
 
 
 def newton_schulz_polar_kernel(
-    G: np.ndarray, n_iter: int = 15, record_iterates: bool = False
+    G: np.ndarray,
+    n_iter: int = 15,
+    record_iterates: bool = False,
+    *,
+    certify: bool = True,
+    certify_tol: float = 1e-7,
+    require_full_rank: bool = True,
 ) -> np.ndarray | tuple[np.ndarray, list[np.ndarray]]:
     """Strictly SVD-free, matrix-multiply-only Newton-Schulz polar iteration (Muon core).
 
-    Pre-scales G by an exact power of two derived from max|G| before evaluating ||G||_F so
-    extreme scales (e.g. 1e200 * I, 1e-200 * I) never overflow or underflow, then applies
-    X_{k+1} = 0.5 X_k (3 I - X_k^T X_k) with zero SVD or eigendecomposition calls.
-    Rejects zero input with ValueError.
+    Pre-scales G by an exact power of two derived from max|G| for safe norm accumulation
+    (raising ValueError on zero/non-finite input and FloatingPointError if extreme internal
+    dynamic range flushes any nonzero entry to zero during normalization). Transposes wide
+    inputs (m < n) so the inner Gram matrix X^T X always has size min(m, n) x min(m, n),
+    applies X_{k+1} = 0.5 X_k (3 I - X_k^T X_k) with zero SVD calls, restores the original
+    orientation in both the result and recorded history, and verifies the defining polar
+    identities before certifying the answer (when certify=True).
     """
     X, _, _ = _safe_frobenius_prescale(G)
-    I_n = np.eye(X.shape[1], dtype=X.dtype)
-    history: list[np.ndarray] = [X.copy()] if record_iterates else []
+    if X.ndim != 2:
+        raise ValueError(f"Expected a 2D matrix for polar Newton-Schulz (got shape {X.shape}).")
+    transposed = X.shape[0] < X.shape[1]
+    if transposed:
+        X = X.T
+    I_k = np.eye(X.shape[1], dtype=X.dtype)
+    history: list[np.ndarray] = [X.T.copy() if transposed else X.copy()] if record_iterates else []
     for _ in range(n_iter):
-        X = 0.5 * X @ (3.0 * I_n - X.T @ X)
+        X = 0.5 * X @ (3.0 * I_k - X.T @ X)
         if record_iterates:
-            history.append(X.copy())
-    return (X, history) if record_iterates else X
+            history.append(X.T.copy() if transposed else X.copy())
+    X_out = X.T.copy() if transposed else X
+    if not np.all(np.isfinite(X_out)):
+        raise FloatingPointError("Newton-Schulz polar iteration produced non-finite entries.")
+    if certify:
+        check = verify_polar_identity(G, X_out, rtol=certify_tol, require_full_rank=require_full_rank)
+        if not check["certified"]:
+            raise RuntimeError(f"Newton-Schulz polar defining identity check failed: {check}")
+    return (X_out, history) if record_iterates else X_out
 
 
 def coupled_newton_schulz_inv_sqrt_kernel(
-    A: np.ndarray, n_iter: int = 15, record_iterates: bool = False
+    A: np.ndarray,
+    n_iter: int = 15,
+    record_iterates: bool = False,
+    *,
+    certify: bool = True,
+    certify_tol: float = 1e-6,
 ) -> np.ndarray | tuple[np.ndarray, list[np.ndarray]]:
     """Strictly SVD-free coupled Newton-Schulz iteration for SPD A^{-1/2} (Shampoo core).
 
-    Pre-scales A by an exact power of two from max|A| before forming s = ||A||_F so
-    spectrum(A / s) lies in (0, 1] < 3 without squaring overflow/underflow, iterates
+    Pre-scales A by an exact power of two from max|A| for safe norm accumulation (raising
+    ValueError on zero/non-square/non-finite input and FloatingPointError if extreme internal
+    dynamic range flushes any nonzero entry to zero during normalization), iterates
     Y_0 = A / s, Z_0 = I, T_k = 0.5 (3 I - Z_k Y_k), Y_{k+1} = Y_k T_k, Z_{k+1} = T_k Z_k,
-    and restores Z_k / sqrt(s) -> A^{-1/2} via separate exponent/mantissa square roots
-    with zero SVD or eigendecomposition calls. Rejects zero input with ValueError.
+    restores Z_k / sqrt(s) -> A^{-1/2} via separate exponent/mantissa square roots with zero
+    SVD calls, and verifies A Z^2 = I and Z A Z = I before certifying the output (when certify=True).
     """
-    Y, frob_scaled, exp = _safe_frobenius_prescale(A)
+    A_arr = np.asarray(A, dtype=float)
+    if A_arr.ndim != 2 or A_arr.shape[0] != A_arr.shape[1]:
+        raise ValueError(f"Expected a square 2D SPD matrix (got shape {A_arr.shape}).")
+    Y, frob_scaled, exp = _safe_frobenius_prescale(A_arr)
     n = Y.shape[0]
     I_n = np.eye(n, dtype=float)
     Z = I_n.copy()
@@ -221,6 +372,10 @@ def coupled_newton_schulz_inv_sqrt_kernel(
         if record_iterates:
             history.append(_safe_scale_by_sqrt_frob(Z, frob_scaled, exp, invert=True))
     Z_out = _safe_scale_by_sqrt_frob(Z, frob_scaled, exp, invert=True)
+    if certify:
+        check = verify_inv_sqrt_identity(A_arr, Z_out, rtol=certify_tol)
+        if not check["certified"]:
+            raise RuntimeError(f"Coupled Newton-Schulz inverse-square-root identity check failed: {check}")
     return (Z_out, history) if record_iterates else Z_out
 
 

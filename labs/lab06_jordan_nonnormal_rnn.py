@@ -5,10 +5,90 @@ Companion executable laboratory for Chapter 6 of
 """
 from __future__ import annotations
 
+from decimal import Decimal, localcontext
 import math
 
 import numpy as np
 import sympy as sp
+
+
+def _enclose_jordan_power_2norm(k: int, lam: float, gamma: float, t: int) -> tuple[Decimal, Decimal]:
+    """Return a rigorous (lower_bound, upper_bound) enclosure of ||(lam I_k + gamma N_k)^t||_2
+    in 50-digit Decimal arithmetic via self-certifying Jacobi-Gershgorin residuals on G = (A^t)^T A^t.
+    """
+    with localcontext() as ctx:
+        ctx.prec = 50
+        ld = Decimal.from_float(lam)
+        gd = Decimal.from_float(gamma)
+        M = [[Decimal(0)] * k for _ in range(k)]
+        for j in range(min(k, t + 1)):
+            g_pow = gd**j if j > 0 else Decimal(1)
+            l_pow = ld ** (t - j) if (t - j) > 0 else Decimal(1)
+            val = Decimal(math.comb(t, j)) * g_pow * l_pow
+            for i in range(k - j):
+                M[i][i + j] = val
+        # Exact symmetric PSD Gram matrix G = M^T M
+        G = [[sum(M[r][i] * M[r][j] for r in range(k)) for j in range(k)] for i in range(k)]
+        g_frob = sum((G[i][j] * G[i][j] for i in range(k) for j in range(k)), Decimal(0)).sqrt()
+        if g_frob == 0:
+            return Decimal(0), Decimal(0)
+        # Copy G for Jacobi diagonalization while accumulating Q
+        H = [row[:] for row in G]
+        Q = [[Decimal(1) if i == j else Decimal(0) for j in range(k)] for i in range(k)]
+        for _ in range(14):
+            for p in range(k):
+                for q in range(p + 1, k):
+                    if abs(H[p][q]) <= Decimal("1e-45") * g_frob:
+                        continue
+                    tau = (H[q][q] - H[p][p]) / (Decimal(2) * H[p][q])
+                    t_rot = (Decimal(1) if tau >= 0 else Decimal(-1)) / (
+                        abs(tau) + (Decimal(1) + tau * tau).sqrt()
+                    )
+                    c = Decimal(1) / (Decimal(1) + t_rot * t_rot).sqrt()
+                    s = t_rot * c
+                    for r in range(k):
+                        if r != p and r != q:
+                            hp, hq = H[r][p], H[r][q]
+                            H[r][p] = H[p][r] = c * hp - s * hq
+                            H[r][q] = H[q][r] = s * hp + c * hq
+                    hpp, hqq, hpq = H[p][p], H[q][q], H[p][q]
+                    H[p][p] = c * c * hpp - Decimal(2) * s * c * hpq + s * s * hqq
+                    H[q][q] = s * s * hpp + Decimal(2) * s * c * hpq + c * c * hqq
+                    H[p][q] = H[q][p] = Decimal(0)
+                    for r in range(k):
+                        qp, qq = Q[r][p], Q[r][q]
+                        Q[r][p] = c * qp - s * qq
+                        Q[r][q] = s * qp + c * qq
+        # Certify directly against original G: D = Q^T G Q and eta = ||Q^T Q - I||_F
+        GQ = [[sum(G[i][m] * Q[m][j] for m in range(k)) for j in range(k)] for i in range(k)]
+        D = [[sum(Q[m][i] * GQ[m][j] for m in range(k)) for j in range(k)] for i in range(k)]
+        orth_sq = Decimal(0)
+        for i in range(k):
+            for j in range(k):
+                e = sum(Q[m][i] * Q[m][j] for m in range(k)) - (Decimal(1) if i == j else Decimal(0))
+                orth_sq += e * e
+        eta = orth_sq.sqrt() + Decimal("1e-40")
+        gersh_max = max(
+            abs(D[i][i]) + sum(abs(D[i][j]) for j in range(k) if j != i) for i in range(k)
+        )
+        lam_ub = (gersh_max + Decimal("1e-40") * g_frob) / (Decimal(1) - eta)
+        ub_dec = lam_ub.sqrt() * (Decimal(1) + Decimal("1e-40"))
+        # Certified lower bound from Rayleigh quotient of best column of Q
+        best_col = max(range(k), key=lambda j: D[j][j])
+        col_norm_sq = sum(Q[m][best_col] * Q[m][best_col] for m in range(k))
+        lam_lb = max(Decimal(0), (D[best_col][best_col] - Decimal("1e-40") * g_frob) / (col_norm_sq + Decimal("1e-40")))
+        lb_dec = lam_lb.sqrt() * (Decimal(1) - Decimal("1e-40"))
+        return lb_dec, ub_dec
+
+
+def _round_decimal_up_to_float(val: Decimal) -> float:
+    """Round a nonnegative Decimal strictly upward to an IEEE-754 float64 >= val."""
+    f = float(val)
+    if math.isinf(f) or math.isnan(f):
+        return f
+    while Decimal.from_float(f) < val:
+        f = math.nextafter(f, math.inf)
+    return f
 
 
 def verify_jordan_canonical_form_symbolic() -> dict[str, object]:
@@ -215,16 +295,23 @@ def constructive_jordan_weyr_and_kreiss_polyak(
     radii = np.concatenate([1.0 + np.geomspace(1e-6, 10.0, 500), np.array([1e4])])
     abs_lam = abs(lam)
     abs_gamma = abs(gamma)
+    eps_f64 = float(np.finfo(float).eps)
     for k in (1, 2, 3, 4):
         Ak_mat = lam * np.eye(k)
         for i in range(k - 1):
             Ak_mat[i, i + 1] = gamma
+        ak_norm2 = float(np.linalg.norm(Ak_mat, 2))
+        ak_normf = float(np.linalg.norm(Ak_mat, "fro"))
+        # Higham gamma_k factor for one k x k floating-point matrix multiplication
+        gamma_k = (k * 0.5 * eps_f64) / (1.0 - k * 0.5 * eps_f64)
         # Dynamically extend the time horizon until every binomial envelope term strictly decreases
-        # and their sum falls below the observed window maximum (certifying the global peak).
+        # and their sum falls below the observed window maximum (tail exclusion).
         cur = np.eye(k)
+        cur_err = 0.0
         window_peak = 1.0
         peak_step = 0
-        certified = False
+        step_cheap_ubs: list[float] = []
+        tail_excluded = False
         horizon_steps = 0
         tail_bound = float("inf")
         for t in range(max_horizon + 1):
@@ -232,6 +319,8 @@ def constructive_jordan_weyr_and_kreiss_polyak(
             if nrm > window_peak:
                 window_peak = nrm
                 peak_step = t
+            # Conservative cheap upper bound on true ||A^t||_2 at step t (power + SVD rounding)
+            step_cheap_ubs.append(nrm * (1.0 + 32.0 * k * eps_f64) + cur_err)
             horizon_steps = t
             if abs_lam < 1.0 and t >= min_horizon and t >= k - 1:
                 max_term_ratio = abs_lam * (t + 1) / (t + 2 - k)
@@ -241,10 +330,41 @@ def constructive_jordan_weyr_and_kreiss_polyak(
                         for j in range(k)
                     )
                     if tail_bound < window_peak:
-                        certified = True
+                        tail_excluded = True
                         break
             if t < max_horizon:
+                cur_frob = float(np.linalg.norm(cur, "fro"))
+                cur_err = cur_err * ak_norm2 + gamma_k * cur_frob * ak_normf
                 cur = cur @ Ak_mat
+
+        # Separate tail exclusion from outward-rounded rigorous numerical enclosure
+        enclosed_upper = float("inf")
+        if tail_excluded:
+            # Verify tail exclusion rigorously in 50-digit Decimal and enclose all candidate steps
+            with localcontext() as ctx:
+                ctx.prec = 50
+                ld_abs = abs(Decimal.from_float(lam))
+                gd_abs = abs(Decimal.from_float(gamma))
+                tail_dec = sum(
+                    (
+                        Decimal(math.comb(horizon_steps, j))
+                        * (gd_abs**j if j > 0 else Decimal(1))
+                        * (ld_abs ** (horizon_steps - j) if (horizon_steps - j) > 0 else Decimal(1))
+                        for j in range(k)
+                    ),
+                    Decimal(0),
+                )
+            peak_lb_dec, peak_ub_dec = _enclose_jordan_power_2norm(k, lam, gamma, peak_step)
+            if tail_dec < peak_lb_dec:
+                max_ub_dec = peak_ub_dec
+                for t_cand, cheap_ub in enumerate(step_cheap_ubs):
+                    if t_cand != peak_step and Decimal.from_float(cheap_ub) >= peak_lb_dec:
+                        _, cand_ub_dec = _enclose_jordan_power_2norm(k, lam, gamma, t_cand)
+                        if cand_ub_dec > max_ub_dec:
+                            max_ub_dec = cand_ub_dec
+                enclosed_upper = _round_decimal_up_to_float(max_ub_dec)
+            else:
+                tail_excluded = False
 
         if k == 1 and abs_lam < 1.0:
             # Exact sup_{|z|>1} (|z|-1)/|z-lam| = lim_{r->inf} (r-1)/(r-|lam|) = 1 for |lam| < 1
@@ -273,25 +393,27 @@ def constructive_jordan_weyr_and_kreiss_polyak(
                 )
                 K_lower = max(K_lower, float(max(k_vals)), float(-res.fun))
         scaled_lower = float(np.e * k * K_lower)
-        # Only report a finite certified upper bound when the binomial tail bound proved
-        # ||A^t||_2 < window_peak for all t >= horizon_steps; never alias e*k*K_hat as an upper bound.
-        certified_upper = float(window_peak) if certified else float("inf")
+        # Only report a finite certified upper bound when the tail is excluded AND every candidate
+        # step's power/norm error has been enclosed with outward rounding; never alias e*k*K_hat.
+        certified_upper = enclosed_upper if tail_excluded else float("inf")
         henrici = float(np.sqrt(max(0.0, np.linalg.norm(Ak_mat, "fro") ** 2 - k * (lam**2))))
         kreiss_rows.append(
             {
                 "k": float(k),
+                "window_peak_float_est": window_peak,
                 "window_peak_norm": window_peak,
                 "peak_norm": window_peak,
                 "peak_step": peak_step,
                 "horizon_steps": horizon_steps,
-                "peak_globally_certified": certified,
+                "tail_excluded": tail_excluded,
+                "peak_globally_certified": tail_excluded,
                 "tail_bound_at_horizon": float(tail_bound),
                 "kreiss_lower_est": K_lower,
                 "kreiss_K": K_lower,
                 "scaled_kreiss_lower_est": scaled_lower,
+                "enclosed_upper_bound": certified_upper,
                 "certified_upper_bound": certified_upper,
-                # Deprecated compatibility alias for certified_upper_bound (equals window_peak
-                # only when peak_globally_certified is True, else inf).
+                # Deprecated compatibility alias for enclosed_upper_bound / certified_upper_bound
                 "upper_bound": certified_upper,
                 "henrici_delta_F": henrici,
             }

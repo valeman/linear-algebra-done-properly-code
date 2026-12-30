@@ -181,8 +181,9 @@ def llm_weight_quantization_weyl_study(m: int = 128, n: int = 128, seed: int = 1
 
 
 def davis_kahan_subspace_recovery_study(d: int = 32, r: int = 3, seed: int = 5) -> dict[str, object]:
-    """Verify the Davis-Kahan sin-Theta theorem ||sin Theta(U_r, U_tilde_r)||_2 <= ||E||_2 / delta
-    on symmetric signal-plus-noise covariance recovery across spectral gaps delta.
+    """Verify the Davis-Kahan sin-Theta theorem ||sin Theta(U_r, U_tilde_r)||_2 <= ||E||_2 / delta_tilde
+    with positive mixed spectral gap delta_tilde = lambda_r(A) - lambda_{r+1}(A + E) (or conservative
+    bound ||E||_2 / (delta - ||E||_2) when delta > ||E||_2) on symmetric signal-plus-noise covariance recovery.
     """
     rng = np.random.default_rng(seed)
     Q, _ = np.linalg.qr(rng.standard_normal((d, d)))

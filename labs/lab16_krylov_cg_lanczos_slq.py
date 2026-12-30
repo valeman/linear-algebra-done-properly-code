@@ -91,6 +91,56 @@ def _scaled_norm(v: np.ndarray) -> float:
     return float(_ldexp_safe(np.array([norm_u], dtype=float), exp)[0])
 
 
+def _vec_split_exp(v: np.ndarray) -> tuple[np.ndarray, int]:
+    """Return (v_u, exp) such that v == v_u * 2**exp with max|v_u| in [0.5, 1) (or zeros, 0)."""
+    arr = np.asarray(v, dtype=float)
+    if arr.size == 0:
+        return arr.copy(), 0
+    m = float(np.max(np.abs(arr)))
+    if m == 0.0 or not math.isfinite(m):
+        return arr.copy(), 0
+    exp = _frexp_exp(m)
+    return _ldexp_safe(arr, -exp), exp
+
+
+def _scaled_dot_exp(u: np.ndarray, v: np.ndarray) -> tuple[float, int]:
+    """Return (mantissa, exp) such that u @ v == mantissa * 2**exp with 0.5 <= |mantissa| < 1.0
+    (or (0.0, 0) when identically zero), immune to intermediate overflow/underflow.
+    """
+    u_arr = np.asarray(u, dtype=float)
+    v_arr = np.asarray(v, dtype=float)
+    if u_arr.size == 0:
+        return 0.0, 0
+    if not (np.all(np.isfinite(u_arr)) and np.all(np.isfinite(v_arr))):
+        return math.nan, 0
+    u_max = float(np.max(np.abs(u_arr)))
+    v_max = float(np.max(np.abs(v_arr)))
+    if u_max == 0.0 or v_max == 0.0:
+        return 0.0, 0
+    e_u = _frexp_exp(u_max)
+    e_v = _frexp_exp(v_max)
+    dot_s = float(np.dot(_ldexp_safe(u_arr, -e_u), _ldexp_safe(v_arr, -e_v)))
+    if math.isfinite(dot_s) and abs(dot_s) >= 2.0**-500:
+        m, e = math.frexp(dot_s)
+        return m, e_u + e_v + e
+    # Fallback for wide complementary dynamic ranges where scaled products may underflow
+    nz = (u_arr != 0.0) & (v_arr != 0.0)
+    if not np.any(nz):
+        return 0.0, 0
+    mu, eu = np.frexp(u_arr[nz])
+    mv, ev = np.frexp(v_arr[nz])
+    p_m = mu * mv
+    p_e = eu + ev
+    e_max = int(np.max(p_e))
+    shifts = p_e - e_max
+    keep = shifts >= -1074
+    s = math.fsum(np.ldexp(p_m[keep], shifts[keep]).tolist())
+    if s == 0.0:
+        return 0.0, 0
+    m, e = math.frexp(s)
+    return m, e_max + e
+
+
 def _exact_int_dot_minus_b(a_vals: np.ndarray, x_vals: np.ndarray, b_val: float) -> tuple[float, int]:
     """Exact dyadic-integer evaluation of (sum_j a_vals[j] * x_vals[j]) - b_val.
 
@@ -339,9 +389,15 @@ def conjugate_gradient(
 
     x_n = np.zeros(n, dtype=float)
     r = b_n.copy()
-    z = r if M_inv_n is None else (M_inv_n @ r)
-    p = z.copy()
-    rz = float(np.dot(r, z))
+    r_u, e_r = _vec_split_exp(r)
+    if M_inv_n is None:
+        z_u, e_z = r_u.copy(), e_r
+    else:
+        z_u, e_z_rel = _safe_matvec_exp(M_inv_n, r_u)
+        e_z = e_r + e_z_rel
+    p_u, e_p = z_u.copy(), e_z
+    rz_m, rz_e_rel = _scaled_dot_exp(r_u, z_u)
+    rz_e = e_r + e_z + rz_e_rel
     rel_res = [1.0]
 
     if x_true is not None:
@@ -363,7 +419,7 @@ def conjugate_gradient(
         e0_a = 1.0
         a_errs = []
 
-    if rz <= 0.0 or not np.isfinite(rz):
+    if rz_m <= 0.0 or not math.isfinite(rz_m):
         return _pack(x, rel_res, a_errs, "breakdown", 0)
 
     delta_exp = e_b - e_A
@@ -376,13 +432,24 @@ def conjugate_gradient(
     completed_steps = 0
 
     for step in range(1, max_iter + 1):
-        Ap = A_n @ p
-        pAp = float(np.dot(p, Ap))
-        if pAp <= 0.0 or not np.isfinite(pAp):
+        Ap_u, e_Ap_rel = _safe_matvec_exp(A_n, p_u)
+        e_Ap = e_p + e_Ap_rel
+        pAp_m, pAp_e_rel = _scaled_dot_exp(p_u, Ap_u)
+        pAp_e = e_p + e_Ap + pAp_e_rel
+        if pAp_m <= 0.0 or not math.isfinite(pAp_m):
             status = "breakdown"
             break
-        alpha = rz / pAp
-        x_n_new = x_n + alpha * p
+        alpha_m, alpha_de = math.frexp(rz_m / pAp_m)
+        alpha_e = rz_e - pAp_e + alpha_de
+        dx_n = _ldexp_safe(alpha_m * p_u, alpha_e + e_p)
+        if not np.all(np.isfinite(dx_n)):
+            rel_res[-1] = math.inf
+            return _pack(dx_n, rel_res, a_errs, "overflow", completed_steps)
+        with np.errstate(over="ignore", under="ignore"):
+            x_n_new = x_n + dx_n
+        if not np.all(np.isfinite(x_n_new)):
+            rel_res[-1] = math.inf
+            return _pack(x_n_new, rel_res, a_errs, "overflow", completed_steps)
         if np.array_equal(x_n_new, x_n):
             x_cand = _ldexp_safe(x_n, delta_exp)
             if not np.all(np.isfinite(x_cand)):
@@ -403,7 +470,7 @@ def conjugate_gradient(
 
         x_n = x_n_new
         completed_steps = step
-        r = r - alpha * Ap
+        r = r - _ldexp_safe(alpha_m * Ap_u, alpha_e + e_Ap)
         r_rel = _scaled_norm(r) / b_n_norm
         rel_res.append(r_rel)
 
@@ -435,25 +502,37 @@ def conjugate_gradient(
             if true_rel < 0.5 * prev_refresh_rel:
                 prev_refresh_rel = true_rel
                 r = b_n - A_n @ x_n
-                z = r if M_inv_n is None else (M_inv_n @ r)
-                rz_new = float(np.dot(r, z))
-                if rz_new <= 0.0 or not np.isfinite(rz_new):
+                r_u, e_r = _vec_split_exp(r)
+                if M_inv_n is None:
+                    z_u, e_z = r_u.copy(), e_r
+                else:
+                    z_u, e_z_rel = _safe_matvec_exp(M_inv_n, r_u)
+                    e_z = e_r + e_z_rel
+                rz_new_m, rz_new_e_rel = _scaled_dot_exp(r_u, z_u)
+                rz_new_e = e_r + e_z + rz_new_e_rel
+                if rz_new_m <= 0.0 or not math.isfinite(rz_new_m):
                     rel_res[-1] = best_true_rel
                     if a_errs:
                         a_errs[-1] = best_a_err
                     return _pack(best_x, rel_res, a_errs, "stagnated", best_iter)
-                p = z.copy()
-                rz = rz_new
+                p_u, e_p = z_u.copy(), e_z
+                rz_m, rz_e = rz_new_m, rz_new_e
                 continue
             rel_res[-1] = best_true_rel
             if a_errs:
                 a_errs[-1] = best_a_err
             return _pack(best_x, rel_res, a_errs, "stagnated", best_iter)
 
-        z = r if M_inv_n is None else (M_inv_n @ r)
-        rz_new = float(np.dot(r, z))
-        if rz_new <= 0.0 or not np.isfinite(rz_new):
-            if rz_new == 0.0 and M_inv_n is None:
+        r_u, e_r = _vec_split_exp(r)
+        if M_inv_n is None:
+            z_u, e_z = r_u.copy(), e_r
+        else:
+            z_u, e_z_rel = _safe_matvec_exp(M_inv_n, r_u)
+            e_z = e_r + e_z_rel
+        rz_new_m, rz_new_e_rel = _scaled_dot_exp(r_u, z_u)
+        rz_new_e = e_r + e_z + rz_new_e_rel
+        if rz_new_m <= 0.0 or not math.isfinite(rz_new_m):
+            if rz_new_m == 0.0 and M_inv_n is None:
                 x_cand = _ldexp_safe(x_n, delta_exp)
                 if not np.all(np.isfinite(x_cand)):
                     rel_res[-1] = math.inf
@@ -472,9 +551,14 @@ def conjugate_gradient(
                 return _pack(best_x, rel_res, a_errs, status, best_iter)
             status = "breakdown"
             break
-        beta = rz_new / rz
-        p = z + beta * p
-        rz = rz_new
+        beta_m, beta_de = math.frexp(rz_new_m / rz_m)
+        beta_e = rz_new_e - rz_e + beta_de
+        t_e = beta_e + e_p
+        e_p_new = max(e_z, t_e)
+        p_raw = _ldexp_safe(z_u, e_z - e_p_new) + _ldexp_safe(beta_m * p_u, t_e - e_p_new)
+        p_u, e_p_adj = _vec_split_exp(p_raw)
+        e_p = e_p_new + e_p_adj
+        rz_m, rz_e = rz_new_m, rz_new_e
 
     if status == "breakdown":
         if completed_steps == 0:
@@ -704,13 +788,17 @@ def lanczos_tridiag(
     v0: np.ndarray,
     m: int,
     return_status: bool = False,
+    breakdown_tol: float = 1e-14,
 ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, str]:
     """Run up to m steps of symmetric Lanczos tridiagonalization starting from vector v0
     using per-step exponent-aware operator application (avoiding global scaling erasure of
     active small eigenvalues by inactive large entries), finite-input validation, explicit
-    step-budget handling, and scale-invariant breakdown detection ('completed',
-    'invariant_subspace', 'empty_run', 'zero_start', 'nonfinite', or 'overflow' when
-    return_status=True).
+    step-budget handling, and distinct reporting of exact invariant-subspace breakdown
+    (beta_j == 0 -> 'invariant_subspace') versus tolerance-triggered early stopping
+    (0 < beta_j <= breakdown_tol * scale -> 'breakdown_tol'). The achieved node count is
+    len(alphas) <= m; polynomial exactness up to degree 2*len(alphas) - 1 holds in exact
+    arithmetic for completed or exact-breakdown runs. Other statuses: 'completed',
+    'empty_run', 'zero_start', 'nonfinite', or 'overflow'.
     """
     A_arr = np.asarray(mat, dtype=float)
     v0_arr = np.asarray(v0, dtype=float)
@@ -760,10 +848,11 @@ def lanczos_tridiag(
             if j < m - 1:
                 b_val = _scaled_norm(w)
                 scale = max(w_raw_norm, abs(alphas[j]), betas[j - 1] if j > 0 else 0.0)
-                if b_val == 0.0 or (scale > 0.0 and b_val <= 1e-14 * scale):
+                if b_val == 0.0 or (breakdown_tol > 0.0 and scale > 0.0 and b_val <= breakdown_tol * scale):
                     al_out = _ldexp_safe(alphas[: j + 1], e_A)
                     be_out = _ldexp_safe(betas[:j], e_A)
-                    st = "invariant_subspace" if (np.all(np.isfinite(al_out)) and np.all(np.isfinite(be_out))) else "overflow"
+                    stop_kind = "invariant_subspace" if b_val == 0.0 else "breakdown_tol"
+                    st = stop_kind if (np.all(np.isfinite(al_out)) and np.all(np.isfinite(be_out))) else "overflow"
                     return _pack(al_out, be_out, st)
                 betas[j] = b_val
                 q_prev = q
@@ -809,8 +898,9 @@ def lanczos_tridiag(
             b_u, e_bu = _scaled_norm_exp(w_cur)
             b_cur = float(_ldexp_safe(np.array([b_u], dtype=float), e_bu)[0]) if b_u != 0.0 else 0.0
             scale_cur = max(w_raw_norm_cur, abs(alpha_u), b_prev_cur)
-            if b_u == 0.0 or (scale_cur > 0.0 and b_cur <= 1e-14 * scale_cur):
-                return _pack(alphas[: j + 1], betas[:j], "invariant_subspace")
+            if b_u == 0.0 or (breakdown_tol > 0.0 and scale_cur > 0.0 and b_cur <= breakdown_tol * scale_cur):
+                stop_kind = "invariant_subspace" if b_u == 0.0 else "breakdown_tol"
+                return _pack(alphas[: j + 1], betas[:j], stop_kind)
             beta_val = float(_ldexp_safe(np.array([b_u], dtype=float), e_cur + e_bu)[0])
             if not math.isfinite(beta_val):
                 return _pack(alphas[: j + 1], betas[:j], "overflow")

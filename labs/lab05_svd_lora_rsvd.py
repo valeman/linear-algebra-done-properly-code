@@ -158,14 +158,22 @@ def lora_compression_and_spectral_bounds(
 def lora_gradient_and_svt_completion_demo(
     d: int = 32, rank_true: int = 3, rank_lora: int = 4, seed: int = 11
 ) -> dict[str, object]:
-    """Demonstrate (1) LoRA rank-r gradient descent (B_0 = 0, A_0 ~ N) matching Eckart-Young
-    and (2) Singular Value Thresholding (SVT) nuclear-norm matrix completion from partial entries.
+    """Finite-step demonstration of (1) LoRA rank-r gradient descent (B_0 = 0, A_0 ~ N)
+    and (2) dual Singular Value Thresholding (SVT) for constrained nuclear-norm matrix completion
+    (min tau ||X||_* + 0.5 ||X||_F^2 s.t. P_Omega(X) = P_Omega(M), distinct from primal
+    proximal-gradient updates on penalized completion) with entries observed independently at
+    probability 0.55.
+
+    Logging convention: lora_errs[t] and svt_errs[t] record the relative Frobenius error after
+    t updates (t = 0..249), so lora_final_err / svt_final_err report the step-249 observation
+    (matching Figure 5.1); post-250th-update errors are also returned separately.
     """
     rng = np.random.default_rng(seed)
     U, _ = np.linalg.qr(rng.standard_normal((d, d)))
     V, _ = np.linalg.qr(rng.standard_normal((d, d)))
     sigmas = 1.0 / (np.arange(1, d + 1, dtype=float) ** 1.5)
     dW = (U * sigmas) @ V.T
+    dW_norm = float(np.linalg.norm(dW, "fro"))
 
     # 1) LoRA gradient flow on 0.5 ||(alpha/r) B A - dW||_F^2 with B_0 = 0, A_0 ~ N(0, 1/d)
     alpha = float(rank_lora)
@@ -174,19 +182,26 @@ def lora_gradient_and_svt_completion_demo(
     B_fac = np.zeros((d, rank_lora), dtype=float)
     lr = 0.35
     lora_errs: list[float] = []
-    ey_opt = float(np.linalg.norm(dW - (U[:, :rank_lora] * sigmas[:rank_lora]) @ V[:, :rank_lora].T, "fro") / np.linalg.norm(dW, "fro"))
+    ey_opt = float(
+        np.linalg.norm(
+            dW - (U[:, :rank_lora] * sigmas[:rank_lora]) @ V[:, :rank_lora].T, "fro"
+        )
+        / dW_norm
+    )
     for _ in range(250):
         res = scale * (B_fac @ A_fac) - dW
-        lora_errs.append(float(np.linalg.norm(res, "fro") / np.linalg.norm(dW, "fro")))
+        lora_errs.append(float(np.linalg.norm(res, "fro") / dW_norm))
         gB = scale * (res @ A_fac.T)
         gA = scale * (B_fac.T @ res)
         B_fac -= lr * gB
         A_fac -= lr * gA
+    lora_post_250_err = float(np.linalg.norm(scale * (B_fac @ A_fac) - dW, "fro") / dW_norm)
 
-    # 2) SVT matrix completion on a rank-3 matrix with 55% observed entries
+    # 2) Dual SVT completion on a rank-3 matrix with entries observed independently at p = 0.55
     U3, _ = np.linalg.qr(rng.standard_normal((d, rank_true)))
     V3, _ = np.linalg.qr(rng.standard_normal((d, rank_true)))
     M_true = (U3 * np.array([15.0, 10.0, 6.0])) @ V3.T
+    M_true_norm = float(np.linalg.norm(M_true, "fro"))
     mask = rng.random((d, d)) < 0.55
     M_obs = M_true * mask
 
@@ -197,24 +212,40 @@ def lora_gradient_and_svt_completion_demo(
     for _ in range(250):
         u_y, s_y, vt_y = np.linalg.svd(Y, full_matrices=False)
         X_cur = (u_y * np.maximum(s_y - tau, 0.0)) @ vt_y
-        svt_errs.append(float(np.linalg.norm(X_cur - M_true, "fro") / np.linalg.norm(M_true, "fro")))
+        svt_errs.append(float(np.linalg.norm(X_cur - M_true, "fro") / M_true_norm))
         Y = Y + delta * ((M_obs - X_cur * mask))
+    u_y, s_y, vt_y = np.linalg.svd(Y, full_matrices=False)
+    X_post_250 = (u_y * np.maximum(s_y - tau, 0.0)) @ vt_y
+    svt_post_250_err = float(np.linalg.norm(X_post_250 - M_true, "fro") / M_true_norm)
 
     return {
         "ey_opt_rel_frob": ey_opt,
         "lora_rel_errs": lora_errs,
         "lora_final_err": lora_errs[-1],
+        "lora_err_after_249_updates": lora_errs[-1],
+        "lora_err_after_250_updates": lora_post_250_err,
         "svt_rel_errs": svt_errs,
         "svt_final_err": svt_errs[-1],
+        "svt_err_after_249_updates": svt_errs[-1],
+        "svt_err_after_250_updates": svt_post_250_err,
+        "mask_prob": 0.55,
+        "mask_observed_count": int(np.sum(mask)),
+        "mask_observed_fraction": float(np.mean(mask)),
     }
 
 
 def golub_kahan_bidiagonalization_and_tikhonov_ivanov(
     m: int = 12, n: int = 8, seed: int = 17
 ) -> dict[str, float]:
-    """Implement from-scratch Golub-Kahan Householder bidiagonalization U^T A V = B
-    and verify Tikhonov (1963) <-> Ivanov (1962) Lagrange duality on an ill-conditioned system.
+    """Pedagogical dense Golub-Kahan Householder bidiagonalization U^T A V = B (m >= n >= 1)
+    and Tikhonov (1963) <-> Ivanov (1962) Lagrange duality check.
+
+    Note: Packed Householder reflectors reduce A to B in 4 m n^2 - (4/3) n^3 flops; this
+    pedagogical routine explicitly accumulates full dense orthogonal factors U (O(m^2 n)
+    extra flops) and V (O(n^3) extra flops).
     """
+    if n < 1 or m < n:
+        raise ValueError(f"Expected m >= n >= 1 for Golub-Kahan bidiagonalization, got m={m}, n={n}.")
     rng = np.random.default_rng(seed)
     A = rng.standard_normal((m, n))
     B = A.copy()
@@ -245,7 +276,8 @@ def golub_kahan_bidiagonalization_and_tikhonov_ivanov(
         off_band_mask[k, k] = False
         if k + 1 < n:
             off_band_mask[k, k + 1] = False
-    off_band_err = float(np.max(np.abs(B[off_band_mask])))
+    off_band_vals = B[off_band_mask]
+    off_band_err = float(np.max(np.abs(off_band_vals))) if off_band_vals.size > 0 else 0.0
     recon_err = float(np.linalg.norm(U.T @ A @ V - B, 2))
     sv_err = float(np.max(np.abs(np.linalg.svd(B, compute_uv=False) - np.linalg.svd(A, compute_uv=False))))
 
