@@ -224,9 +224,17 @@ def verify_polar_identity(
         resolvable above 20 * eig_unc_h (otherwise status='inconclusive'), every active eigenvalue
         of H_sym must be strictly > eig_unc_h and match the corresponding singular value of G_s
         relatively within max(rtol * s_j, 2 * eig_unc_h).
+      - Active-subspace scaled skew & symmetry: projecting H onto the SVD-free active eigenbasis
+        B_act (size k x r_g from thin QR + Jordan-Wielandt eigh) and symmetrically scaling by
+        sv_active^{-1/2} gives H_tilde = diag(sv_active^{-1/2}) (B_act^T H B_act) diag(sv_active^{-1/2}),
+        whose canonical value is I_{r_g}. Both local_skew_err = 0.5 * ||H_tilde - H_tilde^T||_F
+        and local_sym_err = ||0.5 * (H_tilde + H_tilde^T) - I_{r_g}||_F must lie within
+        max(rtol, 2 * eig_unc_h / min(sv_active)), rejecting locally rotated active blocks that
+        would pass global Frobenius skew checks.
       - Rank/support & projector agreement: numerical rank of G_s above rank_tol * sigma_1(G_s)
-        (computed via thin QR + 2k x 2k Jordan-Wielandt eigh, zero SVD calls) matches the active
-        unit-singular-value support and left/right orthogonal support projectors of U.
+        matches the active unit-singular-value support and left/right orthogonal support projectors of U.
+      Certification verifies these defining polar residual, spectral, support-projector, and
+      scaled active-subspace checks at the stated tolerances.
     """
     G_s, _, _ = _safe_frobenius_prescale(G)
     U_arr = np.asarray(U, dtype=float)
@@ -247,6 +255,8 @@ def verify_polar_identity(
             "support_err": float("inf"),
             "proj_err": float("inf"),
             "h_spec_err": float("inf"),
+            "local_skew_err": float("inf"),
+            "local_sym_err": float("inf"),
         }
     m, n = G_s.shape
     k = min(m, n)
@@ -315,6 +325,17 @@ def verify_polar_identity(
         h_spec_ok = bool(active_pos_ok and np.all(h_spec_diff <= h_spec_tol))
         h_spec_err = float(np.max(h_spec_diff / np.maximum(sv_active, sv_thresh)))
 
+        # Active-subspace eigenbasis of H (size k x r_g) from Jordan-Wielandt eigh (zero SVD calls)
+        W_act = jw_evecs[:, 2 * k - r_g :][:, ::-1]
+        B_act, _ = np.linalg.qr(math.sqrt(2.0) * W_act[k:, :], mode="reduced")
+        H_act = B_act.T @ H @ B_act
+        inv_sqrt_sv = 1.0 / np.sqrt(sv_active)
+        H_tilde = (inv_sqrt_sv[:, None] * H_act) * inv_sqrt_sv[None, :]
+        local_skew_err = float(0.5 * np.linalg.norm(H_tilde - H_tilde.T, "fro"))
+        local_sym_err = float(np.linalg.norm(0.5 * (H_tilde + H_tilde.T) - np.eye(r_g), "fro"))
+        local_tol = max(rtol, 2.0 * eig_unc_h / float(sv_active[-1]))
+        local_ok = bool((local_skew_err <= local_tol) and (local_sym_err <= local_tol))
+
         # SVD-free orthogonal support projector agreement ||U U^T - P_left||_F and ||U^T U - P_right||_F
         if r_g == k:
             if m >= n:
@@ -332,9 +353,7 @@ def verify_polar_identity(
                 R_a = R_c[:, k:]
                 proj_right_err = float(np.linalg.norm(R_u @ R_u.T - R_a @ R_a.T, "fro"))
         else:
-            W_act = jw_evecs[:, 2 * k - r_g :][:, ::-1]
             A_act, _ = np.linalg.qr(math.sqrt(2.0) * W_act[:k, :], mode="reduced")
-            B_act, _ = np.linalg.qr(math.sqrt(2.0) * W_act[k:, :], mode="reduced")
             if m >= n:
                 U_active = Q_g @ A_act
                 V_active = B_act
@@ -358,6 +377,9 @@ def verify_polar_identity(
         resolvable = False
         h_spec_ok = False
         h_spec_err = float("inf")
+        local_ok = False
+        local_skew_err = float("inf")
+        local_sym_err = float("inf")
         proj_err = float("inf")
 
     support_err = max(active_sv_err, null_sv_err, proj_err)
@@ -366,6 +388,7 @@ def verify_polar_identity(
         and (null_sv_err <= rtol)
         and (proj_err <= rtol)
         and h_spec_ok
+        and local_ok
     )
     all_checks_ok = bool(iso_ok and symmetry_err <= rtol and recon_err <= rtol and psd_ok and support_ok)
     if not resolvable:
@@ -391,6 +414,8 @@ def verify_polar_identity(
         "support_err": support_err,
         "proj_err": proj_err,
         "h_spec_err": h_spec_err,
+        "local_skew_err": local_skew_err,
+        "local_sym_err": local_sym_err,
     }
 
 

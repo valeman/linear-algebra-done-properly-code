@@ -371,25 +371,47 @@ def _vecexp_to_float(m: np.ndarray, e: np.ndarray) -> np.ndarray:
 def _vecexp_dot(
     m1: np.ndarray, e1: np.ndarray, m2: np.ndarray, e2: np.ndarray
 ) -> tuple[float, int]:
-    """Compute sum_i (m1[i] * 2**e1[i]) * (m2[i] * 2**e2[i]) as (mant, exp) without underflow/overflow."""
-    nz = (m1 != 0.0) & (m2 != 0.0)
-    if not np.any(nz):
+    """Compute sum_i (m1[i] * 2**e1[i]) * (m2[i] * 2**e2[i]) as (mant, exp) using exact
+    arbitrary-precision dyadic integer arithmetic, immune to catastrophic cancellation
+    and underflow/overflow across arbitrary binary exponent spans.
+    """
+    terms: list[tuple[int, int]] = []
+    for a_v, ea_v, b_v, eb_v in zip(m1, e1, m2, e2):
+        af = float(a_v)
+        bf = float(b_v)
+        if af == 0.0 or bf == 0.0:
+            continue
+        if not (math.isfinite(af) and math.isfinite(bf)):
+            return math.nan, 0
+        ma, da = math.frexp(af)
+        mb, db = math.frexp(bf)
+        prod = int(math.ldexp(ma, 53)) * int(math.ldexp(mb, 53))
+        terms.append((prod, int(ea_v) + da + int(eb_v) + db - 106))
+    if not terms:
         return 0.0, 0
-    pm = m1[nz] * m2[nz]
-    pe = e1[nz] + e2[nz]
-    while pm.size > 0:
-        e_max = int(np.max(pe))
-        shifts = pe - e_max
-        keep = shifts >= -1074
-        s = math.fsum(np.ldexp(pm[keep], shifts[keep]).tolist())
-        if s != 0.0:
-            m, de = math.frexp(s)
-            return m, e_max + de
-        if np.all(keep):
-            return 0.0, 0
-        pm = pm[~keep]
-        pe = pe[~keep]
-    return 0.0, 0
+    min_exp = min(e for _, e in terms)
+    total = 0
+    for val, e in terms:
+        total += val << (e - min_exp)
+    if total == 0:
+        return 0.0, 0
+    sign = -1.0 if total < 0 else 1.0
+    mag = abs(total)
+    bl = mag.bit_length()
+    if bl > 53:
+        shift = bl - 53
+        q = mag >> shift
+        rem = mag & ((1 << shift) - 1)
+        half = 1 << (shift - 1)
+        if rem > half or (rem == half and (q & 1)):
+            q += 1
+        mant = math.ldexp(float(q), -53)
+        exp = min_exp + bl
+        if mant >= 1.0:
+            mant *= 0.5
+            exp += 1
+        return sign * mant, exp
+    return sign * math.ldexp(float(mag), -bl), min_exp + bl
 
 
 def _vecexp_matvec(
@@ -1163,11 +1185,14 @@ def lanczos_tridiag(
     step-budget handling, and distinct reporting of certified exact invariant-subspace
     breakdown ('invariant_subspace', certified via exact dyadic arithmetic), uncertified
     floating-point zero residual ('numerical_zero', when computed beta_j == 0 without
-    exact invariance certification), and tolerance-triggered early stopping
-    (0 < beta_j <= breakdown_tol * scale -> 'breakdown_tol'). The achieved node count is
-    len(alphas) <= m; polynomial exactness up to degree 2*len(alphas) - 1 holds in exact
-    arithmetic for completed or certified exact-breakdown runs. Other statuses: 'completed',
-    'empty_run', 'zero_start', 'nonfinite', or 'overflow'.
+    exact invariance certification), starting-vector dynamic-range loss ('range_loss',
+    when normalizing v0 drops a nonzero coordinate or nonzero entries span > 500 binary
+    exponents, returned before continuing with a changed Krylov span), and
+    tolerance-triggered early stopping (0 < beta_j <= breakdown_tol * scale ->
+    'breakdown_tol'). The achieved node count is len(alphas) <= m; polynomial exactness
+    up to degree 2*len(alphas) - 1 holds in exact arithmetic for completed or certified
+    exact-breakdown runs. Other statuses: 'completed', 'empty_run', 'zero_start',
+    'nonfinite', or 'overflow'.
     """
     A_arr = np.asarray(mat, dtype=float)
     v0_arr = np.asarray(v0, dtype=float)
@@ -1188,11 +1213,15 @@ def lanczos_tridiag(
     if np.all(v0_arr == 0.0):
         return _pack(np.zeros(0, dtype=float), np.zeros(0, dtype=float), "zero_start")
 
-    v0_max = float(np.max(np.abs(v0_arr)))
+    v0_abs = np.abs(v0_arr)
+    v0_max = float(np.max(v0_abs))
     e_v = _frexp_exp(v0_max)
+    e_v_min = _frexp_exp(float(np.min(v0_abs[v0_abs > 0.0])))
     v0_u = _ldexp_safe(v0_arr, -e_v)
     q = v0_u / float(np.sqrt(np.dot(v0_u, v0_u)))
-    start_range_loss = bool(np.any((v0_arr != 0.0) & (q == 0.0)))
+    start_range_loss = bool(np.any((v0_arr != 0.0) & (q == 0.0)) or ((e_v - e_v_min) > 500))
+    if start_range_loss:
+        return _pack(np.zeros(0, dtype=float), np.zeros(0, dtype=float), "range_loss")
 
     a_abs = np.abs(A_arr)
     a_max = float(np.max(a_abs)) if A_arr.size else 0.0
@@ -1200,7 +1229,7 @@ def lanczos_tridiag(
         return _pack(
             np.zeros(1, dtype=float),
             np.zeros(0, dtype=float),
-            "numerical_zero" if start_range_loss else "invariant_subspace",
+            "invariant_subspace",
         )
     e_A = _frexp_exp(a_max)
     e_A_min = _frexp_exp(float(np.min(a_abs[a_abs > 0.0])))
