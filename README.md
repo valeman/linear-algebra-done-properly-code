@@ -1,6 +1,33 @@
-# Linear Algebra Done Properly — Companion Code
+# Linear Algebra Done Properly — 60 Verified Python Labs & 18 Stability Benchmarks
 
-Official companion Python laboratories for ***Linear Algebra Done Properly: Matrix Theory, Constructive Proofs, Dynamical Systems & Machine Learning*** by **Valery Manokhin, PhD, MBA, CQF** (Northern Star Academic Press, 2026).
+Official open-source MIT companion repository for ***Linear Algebra Done Properly: Matrix Theory, Constructive Proofs, Dynamical Systems & Machine Learning*** by **Valery Manokhin, PhD, MBA, CQF** (Northern Star Academic Press, 2026 · 320 full-color pages · ISBN `978-1-80910-400-7` PB / `978-1-80910-401-4` HC).
+
+- **Book Portal, 16-Page Look Inside & 4 Live Browser Visual Labs:** [linearalgebradoneproperly.com](https://linearalgebradoneproperly.com/)
+- **100-Topic Matrix Theory Primer:** [linearalgebradoneproperly.com/primer](https://linearalgebradoneproperly.com/primer)
+- **18 Live Naive-vs-Stable Benchmarks:** [linearalgebradoneproperly.com/benchmarks](https://linearalgebradoneproperly.com/benchmarks)
+- **Track & Book Comparison Guides:** [Best Linear Algebra Books (2026–2027)](https://linearalgebradoneproperly.com/best-linear-algebra-books) · [For Machine Learning & LLMs](https://linearalgebradoneproperly.com/linear-algebra-for-machine-learning) · [For Quantitative Finance](https://linearalgebradoneproperly.com/linear-algebra-for-quant-finance) · [With Python](https://linearalgebradoneproperly.com/linear-algebra-with-python) · [Axler vs. Strang vs. Constructive](https://linearalgebradoneproperly.com/axler-vs-strang-vs-constructive)
+- **Editions:** [Pro Edition Bundle (Gumroad)](https://valeman.gumroad.com/l/linear_algebra_done_properly_pro) · [Core Monograph PDF](https://valeman.gumroad.com/l/linear_algebra_done_properly) · [Lulu Paperback](https://www.lulu.com/shop/valery-manokhin/linear-algebra-done-properly/paperback/product-q6mr2dd.html) · [Lulu Hardcover](https://www.lulu.com/shop/valery-manokhin/linear-algebra-done-properly/hardcover/product-m29jk95.html) · [Official 35-Rule AI Coding Agent Skill Suite](https://valeman.gumroad.com/l/ladp_complete_matrix_agent_skills_suite)
+
+## 18 Measured Naive-vs-Stable Matrix Benchmarks (Reproducible Below)
+
+| ID | Benchmark | Naive Pattern | Constructive Stable Method | Measured Gain |
+|---|---|---|---|---|
+| `B01` | Linear solve (`κ = 10¹⁰`) | `inv(A) @ b` (`1.22e-08`) | Pivoted LU `solve(A, b)` (`8.78e-17`) | **1.38×10⁸× smaller residual** |
+| `B02` | Barra factor risk (`1500×1500, k=15`) | Dense Cholesky (`402.0 ms`) | Woodbury `O(nk²)` (`0.64 ms`) | **630× faster** |
+| `B03` | Läuchli least squares (`ε = 10⁻⁷`) | Normal Eq. (`3.28e-03`) | Householder QR (`2.54e-16`) | **1.3×10¹³× more accurate** |
+| `B04` | Hilbert(12) orthogonalization | Classical Gram–Schmidt (`5.00`) | Two-Pass MGS / DGKS (`3.71e-16`) | **1.3×10¹⁶× tighter orthogonality** |
+| `B06` | Low-rank SVD (`1200×800, k=20`) | Full SVD (`1484.2 ms`) | Randomized SVD (`85.2 ms`) | **17.4× faster (identical error)** |
+| `B07` | Non-normal Jordan block (`ρ = 0.92`) | Eigenvalue bound `≤ 1` | True peak `‖Aᵏ‖₂ = 1.06×10⁶` | **1.1×10⁶× surge exposed** |
+| `B09` | Muon 5-step Newton–Schulz (`128×128`) | Unscaled `G` (`NaN`) | Normalized `G / ‖G‖_F` | **0% NaN divergence** |
+| `B10` | Nearest correlation matrix | Eigenvalue clip (`diag err 0.146`) | Higham Dykstra (`diag err 0.0`) | **Exact unit diagonal + PSD** |
+| `B11` | Sylvester `AX + XB = C` (`40×40`) | Kronecker `O(n⁶)` (`630.5 ms`) | Bartels–Stewart `O(n³)` (`2.15 ms`) | **293× faster** |
+| `B12` | Hamiltonian Monte Carlo (`120` steps) | Explicit Euler (`|ΔH| = 41.8`) | Symplectic Leapfrog (`0.0024`) | **99.8% acceptance preserved** |
+| `B13` | Singular pencil `Ax = λBx` | `eig(inv(B) @ A)` (crash) | Moler–Stewart QZ (`2, 3, ∞`) | **Handles ∞ modes safely** |
+| `B14` | Entropic OT Sinkhorn (`ε = 5e-3`) | Linear `exp(-C/ε)` (`NaN`) | Log-domain `logsumexp` (`4.18e-6`) | **Zero underflow** |
+| `B15` | High-dim covariance (`p=80, n=100`) | Sample cov `κ₂ = 687.7` | Ledoit–Wolf `κ₂ = 7.1` | **97.2× better conditioned** |
+| `B16` | Conjugate Gradient (`n=400, κ=10⁴`) | Unpreconditioned (`950` iters) | Jacobi-PCG (`9` iters) | **105.6× fewer matvecs** |
+| `B17` | K-FAC preconditioning (`128×128`) | `np.kron(A, B)` (`2.15 GB`) | `vec(B X Aᵀ)` (`0.39 MB`) | **5,460× less RAM** |
+| `B18` | Attention softmax (`N=256, d=64`) | Unscaled `exp(QKᵀ)` (`NaN`) | Scaled Online FlashAttention (`7.5e-17`) | **Exact `O(N)` SRAM tiling** |
 
 ## Quick Start
 
